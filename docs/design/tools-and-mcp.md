@@ -1,6 +1,6 @@
 # 工具层与 MCP 详细设计
 
-> **状态**：草案（M0），等待评审 · **对应 spec 章节**：§3（分层原则 2）、§5.3、§5.7（auth、CLI）、§6.3、§7（安全）、§8 · **最后更新**：2026-11-08（已对齐 spec v1.2）
+> **状态**：草案（M0），等待评审 · **对应 spec 章节**：§3（分层原则 2）、§5.3、§5.7（auth、CLI）、§6.3、§7（安全）、§8 · **最后更新**：2026-11-08（已对齐 spec v1.3.1）
 > 以 spec 为准。本文对 spec 的增补都标了 **〔增补〕**。相关文档：`agents.md`、`llm-router.md`。
 
 ---
@@ -27,7 +27,7 @@ flowchart LR
     GU --> EV[(agent_events · audit_log)]
 ```
 
-- **唯一入口**：只有 `tools/*` 能接触研究数据，所有调用方都必须经过 `ToolGateway`（spec §3 分层原则 2）。Agent 节点、ReAct 循环和 MCP 客户端走的是**同一条** `InProcessGateway.call()` 路径，享有同样的权限，也受同样的护栏约束。直接 import 内核库属于信任边界之外，这样得到的结果在 ledger 中没有 trial，不能注册，也不能 promote（spec §8.3）。
+- **唯一入口**：只有 `tools/*` 能接触研究数据，所有调用方都必须经过 `ToolGateway`（spec §3 分层原则 2）。Agent 节点、ReAct 循环和 MCP 客户端走的是**同一条** `InProcessGateway.call()` 路径，享有同样的权限，也受同样的护栏约束。直接 import 内核库（包括 golden 测试）属于信任边界之外，不受 `SealedWindowError` 约束，这样得到的结果在 ledger 中没有 trial，不能注册，也不能 promote（spec §8.3）。
 - `MCPGateway` 是 `ToolGateway` 的另一种实现：它通过 MCP client 连接一个 `ap mcp serve` 进程。它有两个用途：一是 CI 中的 **parity 测试**（同一组调用分别走进程内和走 MCP，结果必须逐字段一致）；二是〔增补〕可选的“工具服务独立进程”部署。Worker 默认使用 `InProcessGateway`。
 
 ---
@@ -41,8 +41,8 @@ flowchart LR
 @dataclass(frozen=True)
 class Actor:
     kind: Literal["agent", "user", "mcp-client"]
-    id: str                       # 例如 "agent:planner"、"user:alice"、"mcp-client:apikey:7"、"mcp-client:stdio:perlou"
-    roles: frozenset[str] = frozenset()   # researcher、approver、admin（来自 users 表）
+    id: str                       # 例如 "agent:planner"、"user:alice"、"mcp-client:apikey:7"、"mcp-client:stdio:<user_id>"（stdio 的用户解析见 §5.3）
+    roles: frozenset[str] = frozenset()   # researcher、approver、admin（Postgres 存储下来自 users 表；内存存储下自动创建的 local 用户为 admin，spec v1.3.1）
 
 @dataclass(frozen=True)
 class BudgetView:                 # 只读快照，用于展示；真正的扣减在 ledger.reserve() 里原子完成
@@ -69,7 +69,7 @@ class ToolContext:
     sample_every: int = 5         # 研究评估的采样间隔（交易日），与 horizon 一起进入查重键
 ```
 
-`ToolServices.approval_reader` 是**只读**接口，只提供 `get()` 和 `create_pending()`，**不提供** `decide()`（护栏 G4）。
+`ToolServices.approval_reader` 是**受限**接口：除只读的 `get()` 外，只提供 `ensure_pending(run_id, gate, round)`（委托给 `ApprovalWriter.ensure_pending`，幂等，只能建 pending），**不提供** `decide()`（护栏 G4）。研究型 run 中只有 gate 节点（经 `registry.propose` 或直接调用）会走到这里；唯一例外是 interactive run 的 register 审批，由 MCP 调用 `registry.propose` 时创建；worker 和 API 都不创建或 UPSERT 审批（spec v1.3 C1）。
 
 ### 2.2 TrialLedger
 
@@ -86,7 +86,21 @@ class TrialLedger(Protocol):
     def holdout_records(self, holdout_window_id: str) -> list[TrialRecord]: ...
 ```
 
-实现有两套：M2 用 `InMemoryLedger`（单测和 MCP 联调），M4 用 `PgLedger`。PgLedger 在 `trials` 表上建 `UNIQUE(idempotency_key)`，并建部分唯一索引 `UNIQUE(holdout_window_id, canonical_hash, tool) WHERE window='HOLDOUT'`。`holdout_window_id` 是 split 版本（`split_id`）的 holdout 窗口标识，每个 split 版本有自己独立的窗口。trials 表上有 trigger，禁止 UPDATE 和 DELETE（spec §5.6）。
+实现有两套：M2 用 `InMemoryLedger`（单测和 MCP 联调），M4 用 `PgLedger`。PgLedger 在 `trials` 表上建 `UNIQUE(idempotency_key)`，并建部分唯一索引 `trials_holdout_once`：`UNIQUE(holdout_window_id, canonical_hash) WHERE window='HOLDOUT' AND tool='holdout.evaluate'`（spec v1.3 只约束 `holdout.evaluate`）。`holdout_window_id` 是 split 版本（`split_id`）的 holdout 窗口标识，每个 split 版本有自己独立的窗口。trials 表上有 trigger，禁止 UPDATE 和 DELETE（spec §5.6）。
+
+`window` 取值为 `IS | HOLDOUT | RESERVED`（spec v1.3 B1）：RESERVED = (holdout_end, split.data_end]，split.data_end 是创建该 split 版本时数据的最后一天；FORWARD（t > split.data_end 且晚于相关因子或策略的批准时间；builtin 因子不需要 approved_at）**不写入 trials 表**，属于模拟盘和监控的范畴。`trials.run_id` 只在 `tool ∈ {cli_backtest, paper_replay}` 时允许为空。
+
+`idempotency_key` 格式只认这一份（spec v1.3 B3）：
+
+| 来源 | 格式 |
+|---|---|
+| 研究图中的 evaluate | `run:{run_id}:eval:{canonical_hash}:{split_id}:{horizon}:{sample_every}` |
+| 研究图中的 backtest | `run:{run_id}:bt:{canonical_hash}:{window}` |
+| holdout | `run:{run_id}:ho:{canonical_hash}` |
+| CLI 封存回测 | `cli:{user_id}:{config_hash}:{from}:{to}` |
+| 封存回放 | `replay:{user_id}:{strategy_version}:{from}:{to}` |
+
+同一个 key 再次执行时**直接复用已有记录**：不新建 trial，返回第一次的结果（同一个窗口不会提供新信息）。这张表只描述 trial 的幂等键；审批的唯一性只由 `(run_id, gate, round)` 保证（唯一索引 `approvals_gate_once`）。
 
 ### 2.3 ToolResult 与 ToolSpec
 
@@ -169,7 +183,7 @@ class InProcessGateway:
      "ic": {"type": "number"}, "icir": {"type": "number"}, "t": {"type": "number"}, "p": {"type": "number"},
      "n_periods": {"type": "integer"}, "ic_h1": {"type": "number"}, "ic_h2": {"type": "number"},
      "coverage": {"type": "number"}, "lookahead_ok": {"type": "boolean"}, "pos_ratio": {"type": "number"},
-     "max_corr": {"type": "number"}, "max_corr_with": {"type": ["string", "null"]},
+     "max_corr": {"type": "number"}, "max_corr_with": {"type": ["string", "null"], "description": "面向 agent/mcp-client 时脱敏：对方是 production、基线因子或本 run 候选时给标识，否则为 \"library_factor\""},
      "turnover": {"type": ["number", "null"]}, "sector_share": {"type": ["number", "null"]}}}
 }}
 ```
@@ -246,7 +260,7 @@ class InProcessGateway:
   3. `ledger.reserve()`。
   4. 用 `IsDataView` 求值（受 G1 约束），得到 IC 序列（Rank IC）以及各项统计量，并执行 `lookahead_test`，再计算与 production 和 approved 因子的最大相关。
   5. `ledger.append()`：无论结果是 `ok` 还是 `error`，都会写入 trial，并计入 N。
-- 脱敏：对 agent 和 mcp-client 调用者，最大相关的对象是 approved 因子时，`max_corr` 照常返回，`max_corr_with` 置为 null，避免暴露 production 和基线因子以外的因子名（spec §8.3）。
+- 脱敏（spec v1.3 A2）：对 agent 和 mcp-client 调用者，`max_corr` 只返回数值；`max_corr_with` 只在对方是 production 因子、基线因子或本 run 内的候选时给出标识（因子名或候选 key），其他情况（approved 但还没上线的因子）一律写成 `"library_factor"`，避免暴露 production 和基线因子以外的因子名（spec §8.3）。
 - 示例：`factor_evaluate({"expr":"-ts_std(ret, 20)","hypothesis_ref":"r_8f2:3"})` 返回 `{"trial_id":42,"status":"ok","metrics":{"ic":0.031,"t":2.71,"p":0.007,"coverage":0.93,"lookahead_ok":true,"max_corr":0.41,…}}`
 
 #### `factor.correlate` → `factor_correlate`
@@ -265,7 +279,7 @@ class InProcessGateway:
 |---|---|---|---|
 | research（只能用 IS）；internal（可用 HOLDOUT） | **是** | G1、G2；HOLDOUT 时加 G3 | E_NOT_FOUND、E_BUDGET_*、E_HOLDOUT_* |
 
-- 输入：`{"type":"object","additionalProperties":false,"required":["trial_id"],"properties":{"trial_id":{"type":"integer"},"method":{"enum":["topn","quantile"],"default":"topn"},"top_n":{"type":"integer","minimum":10,"maximum":100,"default":30},"n_quantiles":{"enum":[5,10],"default":5}}}`。internal profile 还接受 `window: "IS"|"HOLDOUT"` 和 `approval_id`，research profile 的输入模型里**没有这两个字段**，传了会因 `extra="forbid"` 被拒绝。
+- 输入：`{"type":"object","additionalProperties":false,"required":["trial_id"],"properties":{"trial_id":{"type":"integer"},"method":{"enum":["topn","quantile"],"default":"topn"},"top_n":{"type":"integer","minimum":10,"maximum":100,"default":30},"n_quantiles":{"enum":[5,10],"default":5}}}`。internal profile 还接受 `window: "IS"|"HOLDOUT"` 和 `approval_id`，research profile 的输入模型里**没有这两个字段**，传了会因 `extra="forbid"` 被拒绝。`RESERVED` 窗口不对任何工具开放，只能经 CLI 封存回测（admin + `--allow-sealed-window`）访问。幂等键为 `run:{run_id}:bt:{canonical_hash}:{window}`，重复请求直接复用第一次的结果。
 - 输出：`{"backtest_id":str,"trial_id":int,"bt_trial_id":int,"window":"IS"|"HOLDOUT","metrics":{"ann_ret":num,"ann_vol":num,"sharpe":num,"mdd":num,"turnover":num,"cost_drag":num,"quantile_returns":[num],"monotonic":bool}}`
 - 只能对已有的 ok trial 运行（spec §5.3）。成本用 `quant/rules` 的默认设置：佣金、印花税和一手 100 股。返回值中**不包含**带日期的 NAV 序列；NAV 的 Parquet 路径只写入 backtests 表，供 Web 端读取。
 - 示例：`backtest_run({"trial_id":42,"method":"quantile","n_quantiles":5})`
@@ -289,7 +303,7 @@ class InProcessGateway:
 
 - 输入：`{"type":"object","additionalProperties":false,"properties":{"canonical_hash":{"type":"string"},"family":{"type":"string"},"scope":{"enum":["self","all"],"default":"all"},"status":{"enum":["ok","error","all"],"default":"ok"},"order":{"enum":["recent","abs_t"],"default":"recent"},"limit":{"type":"integer","minimum":1,"maximum":100,"default":30},"offset":{"type":"integer","minimum":0,"default":0}}}`
 - 输出：`{"total":int,"items":[{"trial_id":int,"expr":str,"canonical_hash":str,"family":str|null,"status":str,"metrics":ISMetrics|null,"ic_sign":-1|0|1,"abs_t_bucket":"<1"|"1-2"|"2-3"|">3"}]}`
-- 按调用者区分：`actor.kind=="agent"` 时，`metrics` 为 null，只返回 `ic_sign` 和 `abs_t_bucket`（agents.md §2.2）；`user` 和 `mcp-client` 可以拿到完整的 IS 指标。**无论谁调用，都不返回 holdout 结果，也不透露某个表达式是否做过 holdout。**
+- 按调用者区分：`actor.kind=="agent"` 时，`metrics` 为 null，只返回 `ic_sign` 和 `abs_t_bucket`（agents.md §2.2）；`user` 和 `mcp-client` 可以拿到完整的 IS 指标，但 `max_corr` 只返回数值。**对 mcp-client 不返回 `max_corr_with` 的具体名字**（spec v1.3 A2，有相关对象时一律写 `"library_factor"`）；agent 拿不到 `metrics`，所以也拿不到 `max_corr` 和 `max_corr_with`。**无论谁调用，都不返回 holdout 结果，也不透露某个表达式是否做过 holdout。**
 - 示例：`research_trials({"family":"volatility","order":"abs_t","limit":10})`
 
 #### `registry.list` → `registry_list`
@@ -307,11 +321,13 @@ class InProcessGateway:
 
 | profile | 计 trial | 护栏 | 错误码 |
 |---|---|---|---|
-| research | 否 | G4（只能创建 pending 状态的审批）、目标 trial 必须是 IS 且状态为 ok、幂等 | E_NOT_FOUND、E_CONFLICT（名称冲突） |
+| research | 否 | G4（只能创建 pending 状态的审批）、目标 trial 必须是 IS 且状态为 ok、审批唯一性由 `(run_id, gate, round)` 保证 | E_NOT_FOUND、E_CONFLICT（名称冲突） |
 
 - 输入：`{"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","minItems":1,"maxItems":5,"items":{"type":"object","additionalProperties":false,"required":["trial_id","name_suggestion","rationale"],"properties":{"trial_id":{"type":"integer"},"name_suggestion":{"type":"string","pattern":"^[a-z][a-z0-9_]{2,40}$"},"rationale":{"type":"string","maxLength":500}}}},"report_id":{"type":"string"}}}`
 - 输出：`{"approval_id":str,"status":"pending","factors":[{"factor_id":str,"name":str,"status":"candidate"}]}`
-- 一次调用只创建**一条** `approvals(kind=register)`。如果快照是合成数据，审批的 payload 中会带 `is_synthetic=true`，审批中心显示红色横幅。
+- 一次调用只创建**一条** `approvals(kind=register)`，经 `ApprovalWriter.ensure_pending(run_id, gate="register", round)` 幂等创建，审批唯一性由 `(run_id, gate, round)` 保证：研究型 run 中由 gate_register 节点调用（round 固定为 0）；propose 重跑（spec v1.3.1）：该节点在 `interrupt` 恢复时会重跑，此时 propose 命中同一 `(run_id, gate, round)` 的已有审批就直接返回它，不再改动 factors（agents.md §5.1）。interactive run（MCP）的审批在调用本工具时由 services 调用 `ensure_pending` 创建，这是“只由 gate 节点创建”规则的唯一例外；每 propose 一次 round 加 1，所以 `approvals_gate_once (run_id, gate, round)` 不会冲突。如果快照是合成数据，审批的 payload 中会带 `is_synthetic=true`，审批中心显示红色横幅。输入的 `name_suggestion` 在审批 payload 的候选中记为 `suggested_name`（api.md §2.3），作为 `DecisionIn.names` 的默认值。
+- 命名：`name_suggestion` 的正则 `^[a-z][a-z0-9_]{2,40}$` 只约束 **DSL 因子**，不要求 `dsl_` 前缀，来源记录在 `kind` 字段（builtin/dsl）；builtin 因子（例如 `ep`、`bp`）在 registry 和数据库两层都豁免这条正则（spec v1.3 E）。
+- interactive run 的审批路径（spec v1.3 C3/C4）：没有 thread，decide 和 expire 都由 `services.approvals` 直接完成状态迁移，**不投递** `research.resume`；部分批准时，选中的条目由 services 登记为 approved，没有被选中的候选一律改为 `rejected`（`factor_events(register_rejected)`），释放 live hash；过期时全部候选改为 `rejected`（`register_expired`）。API 字段 `selected_candidate_keys` 对应数据库 `approval_items.selected`（boolean），两层表示都保留。
 - 示例：`registry_propose({"items":[{"trial_id":42,"name_suggestion":"lowvol_20","rationale":"彩票偏好"}]})`
 
 ### 3.2 Ops profile（全部只读，不计 trial）
@@ -325,6 +341,7 @@ class InProcessGateway:
 | `report.verify_numbers` / `report_verify_numbers` | `{"text":{"maxLength":50000},"source":{"oneOf":[{"kind":"daily_report","id":str},{"kind":"run_report","id":str},{"kind":"text","text":str}]}}` | `{"ok":bool,"n_numbers":int,"issues":[{"token","reason"}]}` | E_NOT_FOUND |
 
 - Ops profile 的数据都属于 FORWARD 区间或运维数据，可以包含日期和股票代码。G5 在这里只拦截 **HOLDOUT 区间的研究结果**。
+- 回放区间受控（spec v1.3 A1）：`ap trade paper --replay A:B` 和 `pipeline.daily` 的 `replay_range` 默认只允许落在 FORWARD 区间；回放 HOLDOUT 或 RESERVED 时与 `ap backtest run` 相同，要求 admin 身份加 `--allow-sealed-window`，并写 ledger（trial，`tool=paper_replay`，`run_id` 可为空，幂等键 `replay:{user_id}:{strategy_version}:{from}:{to}`）和 audit_log。封存回测或回放的区间只要与 HOLDOUT 有交集，trial 就填写 `holdout_window_id`，即使 window 记为 RESERVED。任何 MCP 或 Agent 工具都不能发起回放；CI 和演示用的 replay 只使用合成快照或 FORWARD 区间。
 - `report.verify_numbers` 复用 agents.md §6.3 第 4 步的算法：把 `text` 中的数字和来源中的数字池逐一比对。
 - 示例：`monitor_alerts({"status":"open","level":"P1"})`
 
@@ -332,8 +349,8 @@ class InProcessGateway:
 
 | 工具 | 输入 | 输出 | 护栏与错误码 |
 |---|---|---|---|
-| `holdout.evaluate` | `{"approval_id":str,"canonical_hash":str}` | `{"trial_id":int,"window":"HOLDOUT","metrics":{"ic","icir","t","p","n_periods"},"evidence_level":"PSEUDO_OOS","contamination":"full"\|"partial"\|"none"\|"unknown"}` | G2（使用 holdout 审批时预留的额度）、G3 全部规则；错误码 E_HOLDOUT_NO_APPROVAL、E_HOLDOUT_NOT_SELECTED、E_HOLDOUT_REUSED、E_HOLDOUT_REUSED_CORR、E_HOLDOUT_LIMIT |
-| `backtest.run`（window=HOLDOUT） | 见 §3.1，必须带 `approval_id` | 同 §3.1 | G3：审批必须已批准，候选必须在审批的选择之中；同一个 hash 的 HOLDOUT 回测只能做一次 |
+| `holdout.evaluate` | `{"approval_id":str,"canonical_hash":str}` | `{"trial_id":int,"window":"HOLDOUT","metrics":{"ic","icir","t","p","n_periods"},"evidence_level":"PSEUDO_OOS","contamination":"full"\|"partial"\|"none"\|"unknown"}` | G2（使用 holdout 审批时预留的额度）、G3 第 1–5 条；错误码 E_HOLDOUT_NO_APPROVAL、E_HOLDOUT_NOT_SELECTED、E_HOLDOUT_REUSED、E_HOLDOUT_REUSED_CORR、E_HOLDOUT_LIMIT |
+| `backtest.run`（window=HOLDOUT） | 见 §3.1，必须带 `approval_id` | 同 §3.1 | G3：审批必须已批准，候选必须在审批的选择之中；同一个 `holdout_window_id` 下该 hash 必须已有 holdout.evaluate trial，否则拒绝（G3 第 6 条）；同一个 hash 的 HOLDOUT 回测只能做一次（同一 run 内由幂等键 `run:{run_id}:bt:{canonical_hash}:HOLDOUT` 保证，重复请求直接复用；`trials_holdout_once` 不约束这类 trial） |
 | `registry.register` | `{"approval_id":str}` | `{"factors":[{"factor_id","name","status":"approved"}]}` | 工具会**自己读取**审批状态，必须是 approved 且 kind 为 register；因子名取审批决策的 `names`，没有时取 `registry.propose` 的建议名；这个工具只改 factors 表，不改 approvals 表 |
 | `ops.propose`〔增补〕 | `{"proposals":[OpsProposal](≤5)}`（agents.md §8.4） | `{"approval_ids":[str],"skipped":[{"index","reason"}]}` | G4；按指纹去重 |
 
@@ -363,15 +380,16 @@ class InProcessGateway:
 
 **G3 Holdout 只能用一次**
 
-1. `approval_id` 对应的审批必须满足：kind 为 holdout，status 为 approved，`subject_run_id` 与 `ctx.run_id` 相同，并且 `canonical_hash` 的前 12 位在审批决策的 `selected_candidate_keys` 之中。
-2. **按哈希去重**：在同一个 `holdout_window_id` 下，如果已经有 window 为 HOLDOUT、`tool` 相同的 trial 使用了这个 `canonical_hash`（**全局范围，跨所有 run**），返回 `E_HOLDOUT_REUSED`。这条规则同时由部分唯一索引 `(holdout_window_id, canonical_hash, tool)` 兜底；索引带 `tool` 列，是因为同一候选的 `holdout.evaluate` 和 HOLDOUT 回测各写一条 trial。
+1. `approval_id` 对应的审批必须满足：kind 为 holdout，status 为 approved，`subject_run_id` 与 `ctx.run_id` 相同，并且 `canonical_hash` 的前 12 位在审批决策的 `selected_candidate_keys` 之中（数据库层即 `approval_items.selected = true` 的条目）。
+2. **按哈希去重**：在同一个 `holdout_window_id` 下，如果已经有 `tool=holdout.evaluate` 的 HOLDOUT trial 使用了这个 `canonical_hash`（**全局范围，跨所有 run**），返回 `E_HOLDOUT_REUSED`。这条规则同时由部分唯一索引 `trials_holdout_once (holdout_window_id, canonical_hash) WHERE window='HOLDOUT' AND tool='holdout.evaluate'` 兜底；索引只约束 `holdout.evaluate`，因为同一候选的 HOLDOUT 回测、CLI 封存回测（`cli_backtest`）和封存回放（`paper_replay`）也会写 window 为 HOLDOUT 的 trial，它们由各自的幂等键去重（同 key 直接复用）。
 3. **按相关性去重**：对同一个 holdout 窗口下所有已经测过的表达式，**只用 IS 数据**计算截面 Spearman 相关的各期均值。只要有一个绝对值超过 0.95，就返回 `E_HOLDOUT_REUSED_CORR`，并在 details 里给出最相关的 trial_id。之所以用 IS 而不用 HOLDOUT 数据计算相关，是因为在 HOLDOUT 上计算本身就算是一次“偷看”。
 4. 本 run 已经完成的 HOLDOUT trial 数量必须小于 `cfg.holdout_limit`，否则返回 `E_HOLDOUT_LIMIT`。
 5. 结果只写入 trials（window 为 HOLDOUT）并返回给调用节点。`research.trials`、`registry.list` 和 `data.*` 这些工具都不会读 HOLDOUT 记录，这一点由仓储层的查询函数签名保证：research 仓储里根本**没有**读取 HOLDOUT 记录的函数。
+6. **HOLDOUT 回测的前置条件**（只适用于 `backtest.run(window=HOLDOUT)`）：同一个 `holdout_window_id` 下，该 `canonical_hash` 必须已有一条 `tool=holdout.evaluate` 的 trial，否则拒绝，返回 `E_HOLDOUT_NOT_EVALUATED`（spec v1.3.1；这条只在 services 和工具层校验，是否再加 DB trigger 兜底留到实现阶段决定）。CLI 封存回测和封存回放写入的 HOLDOUT trial 不满足这一条件。
 
 **G4 任何工具都不能审批**
 
-- 工具能拿到的审批接口只有 `ApprovalReader` 的 `get()` 和 `create_pending()`。把状态改为 approved 或 rejected 的 `decide()` 只存在于 `src/alphapilot/services/approvals.py` 中（应用服务层，见 spec §5.1），而且要求 `Actor.kind == "user"`，同时具备 approver 角色。
+- 工具能拿到的审批接口只有 `ApprovalReader` 的 `get()` 和 `ensure_pending()`。把状态改为 approved 或 rejected 的 `decide()` 只存在于 `src/alphapilot/services/approvals.py` 中（应用服务层，见 spec §5.1），而且要求 `Actor.kind == "user"`，同时具备 approver 角色。
 - 数据库层面再加一道防线（〔增补〕，M4）：worker 和 MCP 使用的数据库角色 `ap_tools` 对 `approvals.status`、`decided_by`、`decided_at` 这几列没有 UPDATE 权限。
 - 如果有任何代码路径试图让工具完成审批，就抛 `E_APPROVAL_FORBIDDEN`，并写审计日志。
 
@@ -420,6 +438,7 @@ class RedactionViolation(GuardrailError): ...  # E_REDACTION
 | E_DATA_CUTOFF | 护栏 | 否 | strict 模式下请求越过了 `is_end` |
 | E_HOLDOUT_NO_APPROVAL | 护栏 | 否 | 没有审批、审批未通过，或审批不属于本 run |
 | E_HOLDOUT_NOT_SELECTED | 护栏 | 否 | 该候选不在审批的选择之中 |
+| E_HOLDOUT_NOT_EVALUATED | 护栏 | 否 | HOLDOUT 回测时，同一个 `holdout_window_id` 下该 hash 还没有 holdout.evaluate trial（工具层错误码，在本文定义；API 层统一映射为 HTTP 409，spec v1.3.1） |
 | E_HOLDOUT_REUSED | 护栏 | 否 | 同一个 canonical_hash 已经做过 holdout |
 | E_HOLDOUT_REUSED_CORR | 护栏 | 否 | 与已经做过 holdout 的表达式相关性超过 0.95 |
 | E_HOLDOUT_LIMIT | 护栏 | 否 | 超过 `holdout_limit` |
@@ -483,7 +502,7 @@ def _handler(spec: ToolSpec, gw, sessions):
 ```
 
 - `signature_from_model` 把 `input_model` 的每个字段展开为一个带 `Annotated[type, Field(...)]` 的关键字参数，这样 SDK 生成的 `inputSchema` 才是**扁平的**，不会多包一层 `params`。CI 中的 schema parity 测试会断言：`tools/list` 返回的 `inputSchema` 与 `input_model.model_json_schema()` 在语义上等价。
-- 只读工具设 `ToolAnnotations(read_only_hint=True, open_world_hint=False)`。`factor_evaluate`、`backtest_run` 和 `registry_propose` 设 `read_only_hint=False, idempotent_hint=True`。这些注解只是给客户端的提示，**不是**安全措施。
+- 只读工具设 `ToolAnnotations(read_only_hint=True, open_world_hint=False)`。`factor_evaluate` 和 `backtest_run` 设 `read_only_hint=False, idempotent_hint=True`（同一表达式或同一幂等键重复调用直接复用已有 trial）；`registry_propose` 设 `read_only_hint=False, idempotent_hint=False`（interactive run 每次 propose round 加 1，会新建审批，spec v1.3.1）。这些注解只是给客户端的提示，**不是**安全措施。
 
 ### 5.3 Transport
 
@@ -491,7 +510,7 @@ def _handler(spec: ToolSpec, gw, sessions):
 |---|---|---|
 | 命令 | `ap mcp serve --profile research` | `ap mcp serve --profile research --transport http --host 127.0.0.1 --port 8765` |
 | 适用场景 | Claude Code 本机接入（默认） | 远程客户端，或通过 compose 中的 nginx `/mcp/` 反向代理接入 |
-| 认证 | 不需要（由本机进程权限保证）。actor 为 `mcp-client:stdio:<AP_MCP_USER 或 OS 用户>`，必须能对应到 users 表中的 researcher | **必须提供 API key**（spec §7） |
+| 认证 | 不需要网络认证（由本机进程权限保证）。actor 形如 `mcp-client:stdio:<user_id>`，用户按存储类型解析（spec v1.3.1）：内存存储下（M2 的 MCP stdio、M3）为自动创建的本地用户（`username=local`，id 为 `usr_` 加 ULID，角色 admin），**不需要 users 表**；Postgres 存储（M4 及以后）下由环境变量 `AP_API_KEY` 映射到对应用户（与 http 模式同样做 sha256 查 `api_keys` 并检查 researcher 及以上角色），缺失或无效时启动失败〔增补〕。stdio **不读取** `AP_LOCAL_USER`，这个变量只供 CLI 本地模式使用 | **必须提供 API key**（spec §7） |
 | 注意 | **stdout 只能输出 JSON-RPC**。structlog 必须写到 stderr，启动时 `ap` 会把日志 handler 重定向到 stderr | 默认 host 为 127.0.0.1，SDK 会启用 DNS rebinding 保护；请求体上限为 SDK 默认的 4 MiB |
 
 http 模式的组装方式：
@@ -519,7 +538,7 @@ sequenceDiagram
     C->>S: initialize
     C->>S: tools/call data_describe
     S->>R: tool_context(session)
-    R->>DB: 该会话还没有 run：INSERT research_runs(kind=interactive, status=running,<br/>max_trials=mcp.default_trial_budget, snapshot=当前默认快照, actor)
+    R->>DB: 该会话还没有 run：INSERT research_runs(kind=interactive, thread_id=NULL, status=running,<br/>max_trials=mcp.default_trial_budget, snapshot=当前默认快照, actor)
     R-->>S: ToolContext(run_id=r_xxx, actor=mcp-client:…)
     S-->>C: 结果（结构化）
     C->>S: tools/call factor_evaluate
@@ -531,7 +550,8 @@ sequenceDiagram
 - 会话键：stdio 模式下一个进程只有一个会话；streamable-http 模式下用 `Mcp-Session-Id`（以 SDK 会话对象为准，M2 实测）。
 - 每个会话有**独立预算**，`mcp.default_trial_budget` 默认 20，每个 API key 每天默认 60 个（已在 spec v1.2 解决，见 spec §12），trial 计入**全局 ledger**（spec §6.3）。同时还受项目每日上限约束。
 - interactive run 不启动 Research Graph，也没有 thread。它的 `evidence_level` 计算中，模型的截止日按**未知**处理（agents.md §7）。
-- 外部 Agent **看不到 holdout，也无法审批**：internal 工具根本没有注册；`registry_propose` 只会生成 pending 状态的审批。
+- 外部 Agent **看不到 holdout，也无法审批**：internal 工具根本没有注册；`registry_propose` 只会生成 pending 状态的审批（每次 propose round 加 1）。这些审批由人在审批中心 decide，或由 scheduler expire，两种情况都由 `services.approvals` 直接完成状态迁移，**不投递 resume**（见 §3.1 `registry.propose`）。
+- 取消 interactive run 同样走 `services.runs.cancel()`（spec v1.3.1）：名下 pending 的 register 审批置为 `expired`，`decided_by=system:cancel`、`reason=run_cancelled`，其中的候选改为 `rejected`（事件沿用 `register_expired`），不投递 resume。会话结束（run 变为 completed）不处理已有的 pending 审批，它们照常等待人工 decide 或到期 expire。
 - 运维人员可以在 Web 的 Runs 页面中看到这些 interactive run，包括每一次工具调用产生的 `tool` 事件。
 
 ---
@@ -573,6 +593,9 @@ claude mcp add alphapilot-ops -- uv run --directory /path/to/AlphaPilot ap mcp s
 
 # 传入环境变量（例如离线联调）
 claude mcp add alphapilot -e AP_OFFLINE=1 -- uv run --directory /path/to/AlphaPilot ap mcp serve --profile research
+
+# Postgres 存储（M4 及以后）：stdio 由 AP_API_KEY 确定 actor（§5.3）
+claude mcp add alphapilot -e AP_API_KEY=${AP_API_KEY} -- uv run --directory /path/to/AlphaPilot ap mcp serve --profile research
 
 # http（先在另一个终端启动 ap mcp serve --transport http --port 8765）
 claude mcp add --transport http alphapilot-http http://127.0.0.1:8765/mcp --header "X-API-Key: ${AP_API_KEY}"
@@ -618,7 +641,7 @@ npx @modelcontextprotocol/inspector --cli uv run ap mcp serve --profile research
    - 外部 MCP 客户端那一侧的模型，我们控制不了，只能靠 server 的 `instructions` 字段和工具描述来提醒。
 2. **写入时就做净化**：
    - 自由文本字段（statement、rationale、name、note）在写入时就做长度截断、去除控制字符、折叠 Markdown 链接和 HTML 标签；
-   - 因子名必须匹配 `^[a-z][a-z0-9_]{2,40}$`；
+   - DSL 因子名必须匹配 `^[a-z][a-z0-9_]{2,40}$`（不要求 `dsl_` 前缀；builtin 因子豁免）；
    - 读出时再按 §4.1 G5 做一次脱敏。
 3. **纵深防御**：即使模型被注入了指令，它能调用的也只有当前 profile 中的工具。holdout、审批和下单都不在任何对外暴露的 profile 中，预算和 holdout 的约束由工具层硬性执行（ADR-0007）。被注入的最坏后果是浪费掉本会话的 trial 预算，而这些 trial 都会如实计入 N。
 4. **DSL**：外部传入的 `expr` 只经过 AST 白名单解析，永远不会被 `eval`（spec §7）。

@@ -35,7 +35,7 @@
 - [ ] golden 测试：与 qtc 输出一致（误差 1e-8 以内）
 - [ ] CLI：`ap data import-qtc | status | snapshot`、`ap backtest run`
 
-**验收**：`AP_OFFLINE=1 pytest tests/unit tests/golden` 全部通过
+**验收**：`AP_REQUIRE_GOLDEN=1 AP_OFFLINE=1 pytest tests/unit tests/golden` 全部通过（缺少 qtc 缓存时直接失败）；冒烟测试 `ap data import-qtc | status | snapshot`、`ap backtest run`
 
 ## M2 · 工具层与 MCP ⏳
 

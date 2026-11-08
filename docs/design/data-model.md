@@ -1,7 +1,7 @@
 # Postgres 数据模型详细设计
 
 > 状态：**草案，待评审** · 对应 spec：§5.6（持久化）、§2（核心概念）、§5.3（护栏 2/3/4）、§5.7（SSE、Worker、Scheduler、Auth）、§7（可靠、可复现）、§8（诚实性）
-> 最后更新：2026-11-08（已对齐 spec v1.2）
+> 最后更新：2026-11-08（已对齐 spec v1.3.1）
 > 相关：ADR-0001（只用 Postgres）、`api.md` §1.5/§3/§4/§9（本文回填了它列出的扩展项）、`tools-and-mcp.md` §2.2/§4（TrialLedger、预算、G3/G4）、`agents.md` §1.2/§5（gate、thread）、`llm-router.md` §9（llm_calls）、`quant-core.md` §4.6/§12.1（快照、样本切分）。
 > 标注：⊕ = spec §5.6 未列出、本文增补。
 
@@ -21,7 +21,7 @@
 |---|---|---|
 | `ap_owner` | Alembic 迁移 | 拥有全部对象；唯一能执行 DDL |
 | `ap_app` | API（`services/`） | 读写业务表；`approvals` 的决策列可写 |
-| `ap_tools` | worker、MCP server | 读写业务表，但 **`approvals.status/decision/decided_by/decided_at/reason` 无 UPDATE 权限**（tools-and-mcp.md G4）；过期处理走 `SECURITY DEFINER` 函数 `ap.expire_approvals()` |
+| `ap_tools` | worker、MCP server | 读写业务表，但 **`approvals.status/decision/decided_by/decided_at/reason` 无 UPDATE 权限**（tools-and-mcp.md G4）；过期处理走 `SECURITY DEFINER` 函数 `ap.expire_approval(approval_id)`（spec v1.3 `services.approvals.expire()`） |
 | `ap_readonly` | 备份校验、报表 | 只读 |
 
 所有角色对 `trials`、`factor_events`、`audit_log`、`trades`、`oms_events` 都没有 `UPDATE/DELETE/TRUNCATE`（只追加，§4）。
@@ -91,7 +91,7 @@ CREATE TYPE run_kind         AS ENUM ('research', 'interactive');   -- spec v1.2
 CREATE TYPE run_status       AS ENUM ('queued', 'running', 'awaiting_approval', 'completed', 'failed', 'cancelled');
 CREATE TYPE run_outcome      AS ENUM ('registered', 'holdout_declined', 'holdout_failed', 'register_declined',
                                       'negative_budget', 'negative_exhausted', 'llm_unavailable');   -- 与 spec v1.2 顺序一致
-CREATE TYPE trial_window     AS ENUM ('IS', 'HOLDOUT', 'RESERVED');   -- RESERVED 只出现在 tool='cli_backtest'（spec v1.2 §5.7）
+CREATE TYPE trial_window     AS ENUM ('IS', 'HOLDOUT', 'RESERVED');   -- RESERVED = (holdout_end, split.data_end]，只出现在 tool IN ('cli_backtest','paper_replay')；FORWARD 不入 trials（spec v1.3）
 CREATE TYPE evidence_level   AS ENUM ('IS', 'PSEUDO_OOS', 'TRUE_OOS');
 CREATE TYPE trial_status     AS ENUM ('ok', 'error');
 CREATE TYPE trial_pool       AS ENUM ('normal', 'post_gate');
@@ -116,7 +116,8 @@ CREATE TYPE alert_status     AS ENUM ('open', 'acked', 'resolved');
 ```sql
 CREATE TABLE users (
   id            text PRIMARY KEY CHECK (id ~ '^usr_[0-9A-HJKMNP-TV-Z]{26}$'),
-  username      citext NOT NULL UNIQUE,
+  username      citext NOT NULL UNIQUE,                -- 内存存储（M2 的 MCP stdio、M3）自动创建本地用户 username='local'、role='admin'（单人开发场景，spec v1.3.1），id 同样按 usr_+ULID 生成；
+                                                       --   该用户只存在于内存存储，不 seed 进本表；M4 起（Postgres）用 ap user create <name> --role admin 创建首个用户
   display_name  text NOT NULL,
   password_hash text NOT NULL,                         -- argon2id
   role          user_role NOT NULL DEFAULT 'researcher',
@@ -209,11 +210,12 @@ CREATE TABLE splits (                                  -- ⊕ spec v1.2：切分
   embargo_days  smallint NOT NULL CHECK (embargo_days >= 0),   -- 交易日
   holdout_start date NOT NULL,
   holdout_end   date NOT NULL,
+  data_end      date NOT NULL,                         -- spec v1.3：建立该 split 版本时数据的最后一天；RESERVED = (holdout_end, data_end]；qtc09 取 auto，预期 2025-02-28（spec v1.3.1）
   holdout_window_id text NOT NULL UNIQUE,              -- 'ho:2023-01-01:2025-02-14'，由 services 按起止日生成
   description   text NOT NULL DEFAULT '',
   created_by    text NOT NULL,                         -- 'cli:import-qtc' | 'usr_…'（admin）
   created_at    timestamptz NOT NULL DEFAULT now(),
-  CHECK (is_start < is_end AND is_end < holdout_start AND holdout_start <= holdout_end),
+  CHECK (is_start < is_end AND is_end < holdout_start AND holdout_start <= holdout_end AND holdout_end <= data_end),
   UNIQUE (id, holdout_window_id),                      -- 供 trials 的复合外键
   -- 各版本的 HOLDOUT 窗口互不重叠：换一个 split 版本不能重新看同一段 holdout
   EXCLUDE USING gist (daterange(holdout_start, holdout_end, '[]') WITH &&)
@@ -221,7 +223,7 @@ CREATE TABLE splits (                                  -- ⊕ spec v1.2：切分
 -- 不可变（forbid_mutation）。数据刷新后不滑动窗口，而是新建 split 版本；旧版本的 trial 仍计入全局 N
 ```
 
-**split 版本与 holdout 窗口的关系**：一个 split 版本恰好定义一个 HOLDOUT 窗口，`holdout_window_id` 与 `split_id` 一一对应（UNIQUE + 复合外键保证），只是写法不同：`split_id` 是版本名，`holdout_window_id`（`ho:{start}:{end}`）是窗口的可读标识，沿用 agents.md / tools-and-mcp.md 的叫法。由于各版本的 holdout 窗口互不重叠，"每个表达式只能用一次"按 `(holdout_window_id, canonical_hash, tool)` 判定与按 `split_id` 判定等价（§2.4 `trials_holdout_once`）。qtc 09 课的切分由 `ap data import-qtc` 作为 split 版本 `qtc09` 导入（2019-07-01..2022-12-31 / embargo 0 / 2023-01-01..2025-02-14），是 M1–M5 的默认版本。RESERVED（`holdout_end` 之后、因子批准之前）不入表，由 `holdout_end` 与 `factors.approved_at` 推出。
+**split 版本与 holdout 窗口的关系**：一个 split 版本恰好定义一个 HOLDOUT 窗口，`holdout_window_id` 与 `split_id` 一一对应（UNIQUE + 复合外键保证），只是写法不同：`split_id` 是版本名，`holdout_window_id`（`ho:{start}:{end}`）是窗口的可读标识，沿用 agents.md / tools-and-mcp.md 的叫法。由于各版本的 holdout 窗口互不重叠，"每个表达式只能用一次"按 `(holdout_window_id, canonical_hash)`（仅 `tool='holdout.evaluate'`）判定与按 `split_id` 判定等价（§2.4 `trials_holdout_once`）。qtc 09 课的切分由 `ap data import-qtc` 作为 split 版本 `qtc09` 导入（2019-07-01..2022-12-31 / embargo 0 / 2023-01-01..2025-02-14；`data_end` 取 `auto` 即导入数据的最后一天，预期值 2025-02-28，spec v1.3.1），是 M1–M5 的默认版本。窗口边界（spec v1.3）：RESERVED = (`holdout_end`, `splits.data_end`]，由 split 行直接推出；FORWARD = t > `splits.data_end` 且 t > 相关因子或策略的批准时间（builtin 因子没有 `approved_at`，只看 `data_end`），属于模拟盘与监控范畴，**不写入 trials**。
 
 ### 2.3 研究任务
 
@@ -232,7 +234,7 @@ CREATE TABLE research_runs (
   goal             text NOT NULL CHECK (length(goal) BETWEEN 4 AND 500),
   status           run_status NOT NULL,
   outcome          run_outcome,
-  thread_id        text NOT NULL UNIQUE,              -- = id（agents.md：thread_id = run_id）
+  thread_id        text UNIQUE,                       -- research：= id（agents.md：thread_id = run_id）；interactive：NULL（没有 thread，spec v1.3.1）
   snapshot_id      text NOT NULL REFERENCES data_snapshots(id),
   cfg              jsonb NOT NULL,                    -- 合并默认值后的完整 ResearchCfg（含 split_id、horizon、sample_every）
   split_id         text NOT NULL REFERENCES splits(id),   -- 本 run 使用的切分版本（= cfg.split_id）
@@ -242,8 +244,8 @@ CREATE TABLE research_runs (
   post_gate_trials_max  integer NOT NULL DEFAULT 0,
   max_llm_usd      numeric(12,6) NOT NULL CHECK (max_llm_usd > 0),
   llm_cost_usd     numeric(12,6) NOT NULL DEFAULT 0,
-  created_by       text REFERENCES users(id),          -- MCP stdio 会话可能没有用户
-  actor            text NOT NULL,                      -- 'usr_…' | 'mcp-client:apikey:7' | 'mcp-client:stdio:perlou'
+  created_by       text NOT NULL REFERENCES users(id), -- spec v1.3.1：Postgres 下各入口都能解析到用户（MCP stdio 由 AP_API_KEY 映射，不读 AP_LOCAL_USER）
+  actor            text NOT NULL,                      -- 'usr_…' | 'mcp-client:apikey:7'（MCP http 与 Postgres 下的 stdio 都经 API key 确定用户）
   api_key_id       bigint REFERENCES api_keys(id),
   cancel_requested boolean NOT NULL DEFAULT false,
   version          integer NOT NULL DEFAULT 1,         -- 乐观锁
@@ -257,7 +259,7 @@ CREATE TABLE research_runs (
   CHECK (post_gate_trials_used <= post_gate_trials_max),
   CHECK ((status IN ('completed', 'failed', 'cancelled')) = (finished_at IS NOT NULL)),
   CHECK (outcome IS NULL OR status = 'completed'),
-  CHECK (thread_id = id)
+  CHECK ((kind = 'research' AND thread_id IS NOT DISTINCT FROM id) OR (kind = 'interactive' AND thread_id IS NULL))   -- spec v1.3.1；用 IS NOT DISTINCT FROM，避免 research 行 thread_id 为 NULL 时 CHECK 求值为 NULL 而放行
 );
 CREATE INDEX research_runs_status ON research_runs (status, created_at DESC);
 CREATE INDEX research_runs_created_by ON research_runs (created_by, created_at DESC);
@@ -297,19 +299,21 @@ CREATE TABLE research_reports (                        -- ⊕ register 审批引
 ```sql
 CREATE TABLE trials (
   id                bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,   -- 也是 ledger watermark
-  run_id            text REFERENCES research_runs(id), -- 只有 cli_backtest 可以为空（CLI 不属于任何 run）
-  hypothesis_id     bigint REFERENCES hypotheses(id),
+  run_id            text REFERENCES research_runs(id), -- 只有 cli_backtest、paper_replay 可以为空（不属于任何 run）
+  hypothesis_id     bigint REFERENCES hypotheses(id),  -- 首次触发该 trial 的假设；evaluate 幂等键有意不含 hid（spec v1.3.1），同 run 同表达式只有一个 trial，后续假设直接复用，完整对应关系见 hypothesis_trials
   actor             text NOT NULL,                     -- 'agent:coder' | 'mcp-client:apikey:7' | 'usr_…'
   api_key_id        bigint REFERENCES api_keys(id),
-  tool              text NOT NULL CHECK (tool IN ('factor.evaluate', 'backtest.run', 'holdout.evaluate', 'cli_backtest')),
-  "window"          trial_window NOT NULL,
+  tool              text NOT NULL CHECK (tool IN ('factor.evaluate', 'backtest.run', 'holdout.evaluate', 'cli_backtest', 'paper_replay')),
+  "window"          trial_window NOT NULL,             -- 跨窗口区间取最敏感的一个：RESERVED > HOLDOUT > IS（spec v1.3）
+  range_start       date,                              -- ⊕ spec v1.3：本条 trial 实际覆盖的区间（cli_backtest / paper_replay 必填）
+  range_end         date,
   split_id          text NOT NULL REFERENCES splits(id), -- 切分版本（§2.2）
-  holdout_window_id text,                              -- 仅 HOLDOUT 行非空；= splits.holdout_window_id（复合外键）
-  approval_id       text REFERENCES approvals(id),     -- 图内 HOLDOUT 必填（见下方 DEFERRABLE 说明）；cli_backtest 为空
+  holdout_window_id text,                              -- HOLDOUT 行必填；区间与 HOLDOUT 有交集的封存 trial（即使 window=RESERVED）也填（spec v1.3.1）；IS 行为空；= splits.holdout_window_id（复合外键）
+  approval_id       text REFERENCES approvals(id),     -- 图内 HOLDOUT 必填（见下方 DEFERRABLE 说明）；cli_backtest、paper_replay 为空
   parent_trial_id   bigint REFERENCES trials(id),      -- backtest.run / holdout.evaluate 指向原 IS trial
-  expr              text NOT NULL CHECK (length(expr) <= 400),   -- cli_backtest 记因子集合，如 'production:sv_…' | 'builtin'
+  expr              text NOT NULL CHECK (length(expr) <= 400),   -- cli_backtest 记因子集合，如 'production:sv_…' | 'builtin'；paper_replay 记 strategy_version
   canonical_expr    text,
-  canonical_hash    char(64),                          -- DSL 非法时为空（status=error）；cli_backtest 记回测配置的 config_hash
+  canonical_hash    char(64),                          -- DSL 非法时为空（status=error）；cli_backtest 记回测配置的 config_hash；paper_replay 记 strategy_version 的 config_hash
   canonical_version smallint,
   snapshot_id       text NOT NULL REFERENCES data_snapshots(id),
   horizon           smallint NOT NULL CHECK (horizon BETWEEN 1 AND 60),            -- 研究默认 5
@@ -325,18 +329,25 @@ CREATE TABLE trials (
   coverage double precision, lookahead_ok boolean, max_corr double precision, max_corr_with text,
   turnover double precision, sr double precision, skew double precision, kurt double precision,
   metrics           jsonb NOT NULL DEFAULT '{}',       -- 完整指标（含分层收益等）
+  -- max_corr_with 库内存真实名字；对 Agent/MCP 脱敏（spec v1.3）：非 production/基线/本 run 候选一律输出 'library_factor'，research.trials 对 MCP 不返回该列
   evidence_level    evidence_level NOT NULL,
   contamination     text CHECK (contamination IN ('full', 'partial', 'none', 'unknown')),
   pool              trial_pool NOT NULL DEFAULT 'normal',
-  idempotency_key   text NOT NULL UNIQUE,              -- 默认 f"{run_id}:{tool}:{canonical_hash}:{window}"
+  idempotency_key   text NOT NULL UNIQUE,              -- 格式见下方表格（spec v1.3，只认这一份）
   duration_ms       integer,
   created_at        timestamptz NOT NULL DEFAULT now(),
   FOREIGN KEY (split_id, holdout_window_id) REFERENCES splits (id, holdout_window_id),
-  CHECK (run_id IS NOT NULL OR tool = 'cli_backtest'),
-  CHECK (("window" = 'HOLDOUT') = (holdout_window_id IS NOT NULL)),
-  CHECK ("window" = 'IS' OR tool = 'cli_backtest' OR approval_id IS NOT NULL),
+  CHECK (run_id IS NOT NULL OR tool IN ('cli_backtest', 'paper_replay')),
+  CHECK (tool NOT IN ('cli_backtest', 'paper_replay') OR (range_start IS NOT NULL AND range_end IS NOT NULL)),
+  CHECK ((range_start IS NULL) = (range_end IS NULL) AND (range_start IS NULL OR range_start <= range_end)),
+  -- spec v1.3.1：HOLDOUT 必填、IS 必空；RESERVED 行是否填由 services 按区间是否与 HOLDOUT 有交集决定（CHECK 无法跨表比较日期）
+  CHECK (("window" = 'HOLDOUT' AND holdout_window_id IS NOT NULL)
+      OR ("window" = 'IS' AND holdout_window_id IS NULL)
+      OR "window" = 'RESERVED'),
+  CHECK ("window" = 'IS' OR tool IN ('cli_backtest', 'paper_replay') OR approval_id IS NOT NULL),
   CHECK (tool <> 'factor.evaluate' OR "window" = 'IS'),
-  CHECK ("window" <> 'RESERVED' OR tool = 'cli_backtest'),      -- RESERVED 只有 admin + --allow-sealed-window 能碰
+  CHECK (tool <> 'holdout.evaluate' OR "window" = 'HOLDOUT'),
+  CHECK ("window" <> 'RESERVED' OR tool IN ('cli_backtest', 'paper_replay')),   -- RESERVED 只有 admin + --allow-sealed-window 能碰
   CHECK (("window" = 'IS') = (evidence_level = 'IS')),
   CHECK ("window" = 'IS' OR evidence_level = 'PSEUDO_OOS'),       -- HOLDOUT/RESERVED 一律 PSEUDO_OOS（spec §8.1）
   CHECK (("window" = 'IS') = (contamination IS NULL)),            -- 非 IS 必须带 contamination 标签
@@ -349,12 +360,39 @@ CREATE INDEX trials_dedup ON trials (canonical_hash, snapshot_id, split_id, hori
 CREATE INDEX trials_is_window ON trials (id) WHERE "window" = 'IS';           -- N 与 watermark 查询
 CREATE INDEX trials_created_day ON trials (((created_at AT TIME ZONE 'Asia/Shanghai')::date));
 CREATE INDEX trials_actor_day ON trials (api_key_id, created_at) WHERE api_key_id IS NOT NULL;
--- G3：同一 holdout 窗口（与 split 版本一一对应）下，同一 hash 的同一种 HOLDOUT 用途只能出现一次（全局，跨 run；含 tool 列）
+-- G3：同一 holdout 窗口（与 split 版本一一对应）下，同一 hash 的 holdout.evaluate 只能出现一次（全局，跨 run）
+-- spec v1.3：只约束 tool='holdout.evaluate'；backtest.run / cli_backtest / paper_replay 的 HOLDOUT 行靠 idempotency_key 去重
 CREATE UNIQUE INDEX trials_holdout_once
-  ON trials (holdout_window_id, canonical_hash, tool) WHERE "window" = 'HOLDOUT';
+  ON trials (holdout_window_id, canonical_hash) WHERE "window" = 'HOLDOUT' AND tool = 'holdout.evaluate';
 ```
 
-`cli_backtest` 行来自 `ap backtest run --allow-sealed-window`（admin），同一事务内写 `audit_log(action='cli.sealed_window')`；默认模式（只看 builtin/production 因子、截断到 `is_end`）不写 trial。直接 import 内核库得到的结果在 ledger 中没有 trial，因此不能注册、不能 promote（spec §8.3 信任边界）。
+**假设与 trial 的对应（`hypothesis_trials`，spec v1.3.1）**：一个 trial 可以被同 run 内多个假设复用（H9），`trials.hypothesis_id` 只记首次触发者。完整的多对多关系放在下表，只能追加；复用已有 trial 时也要写一行。因子来源链路（`lineage.hypothesis`）展示首次触发的假设，其余假设通过这张表查询。
+
+```sql
+CREATE TABLE hypothesis_trials (
+  hypothesis_id bigint NOT NULL REFERENCES hypotheses(id),
+  trial_id      bigint NOT NULL REFERENCES trials(id),
+  reused        boolean NOT NULL,                        -- false 表示首次触发，true 表示复用
+  created_at    timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (hypothesis_id, trial_id)
+);
+```
+
+`cli_backtest` 行来自 `ap backtest run --allow-sealed-window`（admin），同一事务内写 `audit_log(action='cli.sealed_window')`；`paper_replay` 行来自 `ap trade paper --replay` / `pipeline.daily` 的 `replay_range` 回放封存窗口（同样要求 admin + `--allow-sealed-window`，写 audit_log）。默认模式（只看 builtin/production 因子、区间不与封存窗口重叠；回放只落在 FORWARD）不写 trial；请求区间与封存窗口重叠而未加开关时直接拒绝（`SealedWindowError`），不做截断（spec v1.3）。一次封存回测/回放只写一条 trial，`window` 取触及窗口中最敏感的一个（RESERVED > HOLDOUT > IS），实际区间记在 `range_start/range_end`。只要区间与 HOLDOUT 有交集，就同时填写 `holdout_window_id`，即使 `window` 记为 RESERVED（spec v1.3.1），这样按 holdout 窗口统计"谁看过这段 holdout"时不会漏掉跨窗口的封存 trial。
+
+**HOLDOUT 回测前置校验**（spec v1.3.1，工具层）：`backtest.run(window=HOLDOUT)` 写 trial 前，services 检查同一 `holdout_window_id` 下该 `canonical_hash` 已有一条 `tool='holdout.evaluate'` 的 trial（即 `trials_holdout_once` 命中的那一行），否则拒绝（工具层错误码 `E_HOLDOUT_NOT_EVALUATED`，定义见 tools-and-mcp.md，API 层映射为 409 `holdout-not-evaluated`），不写 trial。这项校验只在 services 和工具层做，是否再加 DB trigger 兜底留到实现阶段决定（spec v1.3.1）。
+
+**idempotency_key 格式**（spec v1.3，只认这一份）：
+
+| 来源 | `tool` | 格式 |
+|---|---|---|
+| 研究图 evaluate | `factor.evaluate` | `run:{run_id}:eval:{canonical_hash}:{split_id}:{horizon}:{sample_every}` |
+| 研究图 backtest | `backtest.run` | `run:{run_id}:bt:{canonical_hash}:{window}` |
+| holdout | `holdout.evaluate` | `run:{run_id}:ho:{canonical_hash}` |
+| CLI 封存回测 | `cli_backtest` | `cli:{user_id}:{config_hash}:{from}:{to}` |
+| 封存回放 | `paper_replay` | `replay:{user_id}:{strategy_version}:{from}:{to}` |
+
+同一个 key 再次执行时**直接复用**已有记录：不新建 trial、不再扣预算，返回第一次的结果（同一窗口不会提供新信息）。直接 import 内核库得到的结果在 ledger 中没有 trial，因此不能注册、不能 promote（spec §8.3 信任边界）。
 
 `approvals` 在 `trials` 之后创建，所以 `trials.approval_id` 的外键在 approvals 建表后用 `ALTER TABLE … ADD CONSTRAINT` 补上。
 
@@ -383,7 +421,7 @@ CREATE TABLE factors (
   created_by        text NOT NULL,
   created_at        timestamptz NOT NULL DEFAULT now(),
   updated_at        timestamptz NOT NULL DEFAULT now(),
-  CHECK (kind = 'builtin' OR name ~ '^[a-z][a-z0-9_]{2,40}$'),         -- 因子名正则统一为 {2,40}；内置因子（ep、bp）沿用原名
+  CHECK (kind = 'builtin' OR name ~ '^[a-z][a-z0-9_]{2,40}$'),         -- 正则只约束 DSL 因子（不要求 dsl_ 前缀，来源记在 kind，如 lowvol_20）；builtin（ep、bp）豁免（spec v1.3）
   CHECK (kind = 'builtin' OR (expr IS NOT NULL AND canonical_hash IS NOT NULL)),
   CHECK (kind = 'builtin' OR status IN ('draft', 'candidate', 'retired', 'rejected') OR origin_trial_id IS NOT NULL),
   CHECK (status NOT IN ('approved', 'production') OR kind = 'builtin' OR approved_at IS NOT NULL),
@@ -397,7 +435,7 @@ CREATE INDEX factors_status ON factors (status);
 CREATE TABLE factor_events (                           -- 只追加
   id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   factor_id   bigint NOT NULL REFERENCES factors(id),
-  event       text NOT NULL CHECK (event IN ('created', 'proposed', 'register_rejected', 'approved',
+  event       text NOT NULL CHECK (event IN ('created', 'proposed', 'register_rejected', 'register_expired', 'approved',
                                              'promoted', 'retired', 'health_warning')),
   from_status factor_status,
   to_status   factor_status NOT NULL,
@@ -427,7 +465,7 @@ CREATE TABLE approvals (
   subject_factor_id           bigint REFERENCES factors(id),
   subject_strategy_version_id text REFERENCES strategy_versions(id),
   gate                        text CHECK (gate IN ('holdout', 'register')),
-  round                       smallint NOT NULL DEFAULT 0,
+  round                       smallint NOT NULL DEFAULT 0,          -- 研究型 run 每个 gate 只有一次，round 固定为 0（节点恢复重跑命中同一行）；interactive run 每次 propose +1（spec v1.3）
   interrupt_id                text,                                -- LangGraph interrupt id
   action                      text CHECK (action IN ('pause_strategy', 'retire_factor', 'rerun_data_update', 'rerun_pipeline',
                                                      'reduce_gross', 'no_action', 'release_kill_switch')),
@@ -435,15 +473,17 @@ CREATE TABLE approvals (
   fingerprint                 text,                                -- ops_action 去重：f"{date}:{action}:{subject}"
   payload                     jsonb NOT NULL,                      -- 创建时的候选卡片快照；之后不可改
   decision                    jsonb,                               -- DecisionIn：{"decision":"approve"|"reject","selected_candidate_keys":["a1b2c3d4e5f6"],
-                                                                   --   "names":{"a1b2c3d4e5f6":"dsl_lowvol_20"}}；key = canonical_hash 前 12 位；
+                                                                   --   "names":{"a1b2c3d4e5f6":"lowvol_20"}}；key = canonical_hash 前 12 位；
                                                                    --   names 只用于 register（默认取 registry.propose 的建议名）；过期时写 {"decision":"expire"}
-  reason                      text,
+  reason                      text,                                -- 过期时由系统写入：'审批超过 {ttl_hours} 小时未处理，系统自动过期'
   requested_by                text NOT NULL,                       -- usr_… | agent:monitor | mcp-client:…
   requested_at                timestamptz NOT NULL DEFAULT now(),
-  decided_by                  text,                                -- usr_… | 'system:expiry'
+  decided_by                  text,                                -- usr_… | 'system:expiry' | 'system:cancel'（run 被取消，spec v1.3.1）；API 输出时用户为 {id, display_name}，系统为字符串
   decided_at                  timestamptz,
   self_approved               boolean,
-  expires_at                  timestamptz,                         -- 默认 requested_at + 7 天（app_settings approval.ttl_hours = 168）
+  expires_at                  timestamptz,                         -- requested_at + approval.ttl_hours（默认 168）。唯一来源是 app_settings 的 approval.ttl_hours（spec v1.3.1）：
+                                                                   --   run 类审批（holdout/register）取创建 run 时复制进 cfg 的快照值；
+                                                                   --   非 run 类审批（promote/retire/ops_action）在创建审批时读取 app_settings 当前值并写入 expires_at
   version                     integer NOT NULL DEFAULT 1,
   CHECK (CASE kind
            WHEN 'holdout'    THEN subject_type = 'run' AND subject_run_id IS NOT NULL AND gate = 'holdout'
@@ -455,9 +495,14 @@ CREATE TABLE approvals (
   CHECK (num_nonnulls(subject_run_id, subject_factor_id, subject_strategy_version_id) <= 1),
   CHECK ((status = 'pending') = (decided_at IS NULL)),
   CHECK (status NOT IN ('approved', 'rejected')
-         OR (decided_by LIKE 'usr\_%' AND reason IS NOT NULL AND length(btrim(reason)) >= 10)),
-  CHECK (status <> 'expired' OR decided_by = 'system:expiry')
+         OR (decided_by IS NOT NULL AND decided_by LIKE 'usr\_%' AND reason IS NOT NULL AND length(btrim(reason)) >= 10)),
+  CHECK (status <> 'expired' OR (decided_by IS NOT NULL AND decided_by IN ('system:expiry', 'system:cancel') AND reason IS NOT NULL))   -- system:cancel 时 reason='run_cancelled'（spec v1.3.1）
 );
+-- 研究型 run：holdout/register 审批只由图的 gate 节点经 ApprovalWriter.ensure_pending(run_id, gate, round) 幂等创建（INSERT … ON CONFLICT DO NOTHING；
+--   gate_register 内部调用 registry.propose，propose 再调用 ensure_pending）。
+-- 唯一例外（spec v1.3.1）：interactive run 的 register 审批在 MCP 调用 registry.propose 时由 services 调用 ensure_pending 创建。
+-- worker 与 API 不 UPSERT 审批；审批唯一性只由 approvals_gate_once 的 (run, gate, round) 保证，没有另外的审批幂等键
+-- propose 重跑（spec v1.3.1）：gate_register 重跑时 propose 命中同一 (run, gate, round) 的已有审批，直接返回，不修改 factors
 CREATE UNIQUE INDEX approvals_gate_once ON approvals (subject_run_id, gate, round) WHERE kind IN ('holdout', 'register');
 CREATE UNIQUE INDEX approvals_factor_pending ON approvals (subject_factor_id, kind)
   WHERE kind IN ('promote', 'retire') AND status = 'pending';
@@ -479,6 +524,8 @@ CREATE TABLE approval_items (
   CHECK (NOT (hard_fail AND selected IS TRUE))          -- spec §5.4：hard_fail 不能被批准
 );
 CREATE INDEX approval_items_hash ON approval_items (canonical_hash);
+-- 命名分层（spec v1.3）：API 的 selected_candidate_keys（canonical_hash 前 12 位列表）在 decide() 中映射为
+--   selected = (left(canonical_hash, 12) = ANY(:selected_candidate_keys))；整体 reject 时全部 false；过期时保持 NULL
 
 ALTER TABLE trials ADD CONSTRAINT trials_approval_fk FOREIGN KEY (approval_id) REFERENCES approvals(id);
 ```
@@ -516,22 +563,52 @@ CREATE TRIGGER approval_items_guard BEFORE UPDATE ON approval_items FOR EACH ROW
 -- G4：工具角色不能改决策列；过期只能走这个函数
 REVOKE UPDATE ON approvals FROM ap_tools;
 GRANT  UPDATE (interrupt_id) ON approvals TO ap_tools;
-CREATE FUNCTION ap.expire_approvals(p_now timestamptz DEFAULT now()) RETURNS SETOF text
-  LANGUAGE sql SECURITY DEFINER SET search_path = ap AS $$
-  WITH e AS (
-    UPDATE approvals SET status = 'expired', decision = '{"decision":"expire"}', decided_by = 'system:expiry', decided_at = p_now
-    WHERE status = 'pending' AND expires_at < p_now RETURNING id, kind, subject_run_id),
-  j AS (  -- spec v1.2：gate 过期 → resume(decision=expire)，图走拒绝分支，run 最终 completed（不是 failed）
+-- spec v1.3：services.approvals.expire(approval_id) 的数据库部分。scheduler 每 10 分钟
+-- SELECT id FROM approvals WHERE status = 'pending' AND expires_at < now()，再对每个 id 单独调用（一个审批一个事务）
+CREATE FUNCTION ap.expire_approval(p_id text, p_now timestamptz DEFAULT now()) RETURNS boolean
+  LANGUAGE plpgsql SECURITY DEFINER SET search_path = ap AS $$
+DECLARE a approvals%ROWTYPE; rk run_kind; ttl integer; msg text;
+BEGIN
+  SELECT * INTO a FROM approvals WHERE id = p_id AND status = 'pending' AND expires_at < p_now FOR UPDATE;
+  IF NOT FOUND THEN RETURN false; END IF;                     -- 已决策或未到期：no-op（幂等）
+  ttl := round(extract(epoch FROM a.expires_at - a.requested_at) / 3600);   -- 即创建时取自 cfg 快照的 ttl_hours
+  msg := format('审批超过 %s 小时未处理，系统自动过期', ttl);
+  -- 1. 会话变量（factors_transition / audit 读取）
+  PERFORM set_config('ap.approval_id', p_id, true);
+  PERFORM set_config('ap.actor', 'system:expiry', true);
+  PERFORM set_config('ap.reason', msg, true);
+  -- 2. 审批终态
+  UPDATE approvals SET status = 'expired', decision = '{"decision":"expire"}', reason = msg,
+                       decided_by = 'system:expiry', decided_at = p_now
+  WHERE id = p_id;
+  -- 3. register：其中全部 candidate 因子 → rejected（trigger 写 factor_events(register_expired)）
+  IF a.kind = 'register' THEN
+    UPDATE factors SET status = 'rejected'
+    WHERE status = 'candidate' AND id IN (SELECT factor_id FROM approval_items WHERE approval_id = p_id);
+  END IF;
+  -- 4. 审计
+  INSERT INTO audit_log (actor, action, subject, before, after)
+  VALUES ('system:expiry', 'approval.expire', 'approval:' || p_id,
+          jsonb_build_object('status', 'pending'), jsonb_build_object('status', 'expired', 'reason', msg));
+  -- 5. 研究型 run 投递 resume（payload 完全符合 ResumePayload）；interactive run 没有 thread，不投递
+  SELECT kind INTO rk FROM research_runs WHERE id = a.subject_run_id;
+  IF a.kind IN ('holdout', 'register') AND rk = 'research' THEN
     INSERT INTO jobs (kind, payload, unique_key)
-    SELECT 'research.resume', jsonb_build_object('run_id', subject_run_id, 'approval_id', id), 'research.resume:' || id
-    FROM e WHERE kind IN ('holdout', 'register')
-    ON CONFLICT (unique_key) DO NOTHING)
-  SELECT id FROM e $$;
-REVOKE ALL ON FUNCTION ap.expire_approvals(timestamptz) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION ap.expire_approvals(timestamptz) TO ap_tools;   -- scheduler 每 10 分钟调用一次
+    VALUES ('research.resume',
+            jsonb_build_object('run_id', a.subject_run_id, 'approval_id', p_id, 'gate', a.gate,
+                               'decision', 'expire', 'reason', msg, 'decided_by', 'system:expiry'),
+            'research.resume:' || p_id)
+    ON CONFLICT (unique_key) DO NOTHING;
+  END IF;
+  RETURN true;
+END $$;
+REVOKE ALL ON FUNCTION ap.expire_approval(text, timestamptz) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION ap.expire_approval(text, timestamptz) TO ap_tools;   -- scheduler 经 services.approvals.expire() 调用
 ```
 
-`services.approvals.decide()` 的事务顺序（ap_app 角色）：`SELECT … FOR UPDATE` → 校验 `version`（If-Match）、hard_fail、self_approved → `UPDATE approval_items SET selected` → `UPDATE approvals SET status, decision, reason, decided_by, decided_at, self_approved WHERE id=$1 AND version=$2` → `INSERT audit_log` → `INSERT jobs(research.resume …) ON CONFLICT (unique_key) DO NOTHING` → `NOTIFY notifications`。同一事务内完成（ADR-0001 的核心收益）。CLI 本地模式下 `decided_by` 是 `AP_LOCAL_USER` 对应的 `usr_…`，审计记 `channel=cli_local`（spec §5.7）。
+`services.approvals.decide()` 的事务顺序（ap_app 角色）：`SET LOCAL ap.actor / ap.approval_id / ap.reason`（`factors_transition` 依赖）→ `SELECT … FOR UPDATE` → 校验 `version`（If-Match）、hard_fail、self_approved → `UPDATE approval_items SET selected` → `UPDATE approvals SET status, decision, reason, decided_by, decided_at, self_approved WHERE id=$1 AND version=$2` → register 审批：`selected=false` 的候选因子（部分批准中未选中的，或整体 reject 的全部）`UPDATE factors SET status='rejected'`，trigger 写 `register_rejected`，释放 live hash（spec v1.3；spec v1.3.1：这一步**只在** decide() 的事务中执行，图节点 resume 后不重复执行）→ `INSERT audit_log` → 研究型 run：`INSERT jobs(research.resume …, unique_key='research.resume:{approval_id}') ON CONFLICT (unique_key) DO NOTHING`；interactive run 没有 thread，不投递 resume，状态迁移在本事务内由 services 直接完成 → `NOTIFY notifications`。同一事务内完成（ADR-0001 的核心收益）。CLI 本地模式下 `decided_by` 是 `AP_LOCAL_USER` 对应的 `usr_…`，审计记 `channel=cli_local`（spec §5.7）。本地身份解析（spec v1.3.1，取代 v1.3 的"M3 起要求"）：使用内存存储时（M2 的 MCP stdio、M3），系统自动创建本地用户 `username='local'`、`id='usr_'+ULID`，未设置 `AP_LOCAL_USER` 时默认解析为该用户；该用户角色为 admin（单人开发场景）；只有 Postgres 存储（M4 起）才必须设置 `AP_LOCAL_USER`，未设置时报错。MCP stdio 不读 `AP_LOCAL_USER`：内存存储下 actor 为 local 用户，Postgres 存储下由 `AP_API_KEY` 映射到用户（`AP_LOCAL_USER` 只供 CLI 本地模式使用）。
+
+**取消 run 时的审批与候选**（spec v1.3.1）：`services.runs.cancel()` 在同一事务内把该 run 的 pending 审批改为 `expired`，`decision='{"decision":"expire"}'`、`decided_by='system:cancel'`、`reason='run_cancelled'`；若是 register 审批，其中仍为 `candidate` 的因子改为 `rejected`。会话变量设 `ap.actor='system:cancel'`、`ap.approval_id`（逐个审批设置，满足 `factors_transition` 对 DSL 因子的要求），`factors_transition` 沿用 `register_expired` 事件（不新增事件名），通过 `factor_events.actor` 区分是过期（`system:expiry`）还是取消（`system:cancel`）。每条审批写一条 `approval.expire` 审计（actor=`system:cancel`），另写一条 `run.cancel`（api.md §2）。取消不投递 `research.resume`；`ApprovalOut.decision.decision` 为 `"expire"`，与超时过期只靠 `decided_by` 区分。
 
 ### 2.7 策略版本与回测
 
@@ -567,7 +644,7 @@ CREATE TABLE backtests (
   run_id              text REFERENCES research_runs(id),
   trial_id            bigint REFERENCES trials(id),     -- backtest.run 产生的 trial
   strategy_version_id text REFERENCES strategy_versions(id),
-  "window"            text NOT NULL CHECK ("window" IN ('IS', 'HOLDOUT', 'FULL', 'FORWARD')),
+  "window"            text NOT NULL CHECK ("window" IN ('IS', 'HOLDOUT', 'RESERVED', 'FORWARD')),  -- 跨窗口取最敏感的一个，与 trials 同口径；不设 FULL，避免掩盖封存区间
   snapshot_id         text NOT NULL REFERENCES data_snapshots(id),
   config              jsonb NOT NULL,
   config_hash         char(64) NOT NULL,
@@ -590,14 +667,14 @@ CREATE INDEX backtests_trial ON backtests (trial_id);
 CREATE TABLE agent_events (
   id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   run_id     text REFERENCES research_runs(id),        -- Monitor Graph 为空
-  thread_id  text NOT NULL,                            -- run_… | monitor:2026-11-06
+  thread_id  text,                                     -- run_… | monitor:2026-11-06；interactive run 没有 thread，这里为 NULL（spec v1.3.1）
   node       text,
   step       integer,
   type       event_type NOT NULL,
   payload    jsonb NOT NULL,
   trace_id   text,
   ts         timestamptz NOT NULL DEFAULT now(),
-  CHECK (run_id IS NOT NULL OR thread_id LIKE 'monitor:%'),
+  CHECK (run_id IS NOT NULL OR coalesce(thread_id, '') LIKE 'monitor:%'),
   CHECK (pg_column_size(payload) <= 65536)
 );
 CREATE INDEX agent_events_run ON agent_events (run_id, id) WHERE run_id IS NOT NULL;
@@ -895,7 +972,7 @@ stateDiagram-v2
   running --> awaiting_approval: 图遇到 interrupt（gate_holdout / gate_register）
   running --> completed: 到达 END（含阴性结论）
   running --> failed: 不可重试错误 / job 进入 dead
-  running --> cancelled: cancel_requested，节点边界生效
+  running --> cancelled: research：cancel_requested，节点边界生效，worker 经 services.runs.cancel() 收尾；interactive：没有 worker，立即取消
   running --> queued: worker 优雅退出或可重试失败（退避后重跑）
   awaiting_approval --> running: worker 领取 research.resume（批准、拒绝或过期都会 resume；过期走拒绝分支，最终 completed）
   awaiting_approval --> cancelled: 用户取消
@@ -920,7 +997,7 @@ stateDiagram-v2
   [*] --> draft: 手工录入 DSL（CLI）
   [*] --> candidate: registry.propose
   draft --> candidate: registry.propose
-  candidate --> rejected: register 审批被拒或过期（factor_events: register_rejected）
+  candidate --> rejected: register 被拒/部分批准未选中（register_rejected）或过期/run 取消（register_expired）
   candidate --> approved: register 审批通过 → registry.register
   candidate --> retired: 放弃
   approved --> production: promote 审批通过（生成新 strategy_version）
@@ -941,23 +1018,26 @@ BEGIN
                                      ('candidate','rejected'),
                                      ('approved','production'), ('approved','retired'), ('production','retired'));
   IF NOT ok THEN RAISE EXCEPTION 'factors: illegal transition % -> %', OLD.status, NEW.status; END IF;
+  -- nullif：连接复用时，同一 session 用过 SET LOCAL 的 GUC 在事务结束后读到 '' 而不是 NULL
   IF NEW.status IN ('approved','production','retired','rejected') AND OLD.kind = 'dsl'
-     AND current_setting('ap.approval_id', true) IS NULL THEN
+     AND nullif(current_setting('ap.approval_id', true), '') IS NULL THEN
     RAISE EXCEPTION 'factors: % requires ap.approval_id', NEW.status;
   END IF;
   NEW.version := OLD.version + 1; NEW.updated_at := now();
   INSERT INTO ap.factor_events (factor_id, event, from_status, to_status, approval_id, actor, reason)
   VALUES (OLD.id, CASE NEW.status WHEN 'candidate' THEN 'proposed' WHEN 'approved' THEN 'approved'
-                                  WHEN 'production' THEN 'promoted' WHEN 'rejected' THEN 'register_rejected'
+                                  WHEN 'production' THEN 'promoted'
+                                  WHEN 'rejected' THEN CASE WHEN coalesce(current_setting('ap.actor', true), '') LIKE 'system:%'
+                                                         THEN 'register_expired' ELSE 'register_rejected' END   -- spec v1.3.1：按 actor 前缀 system: 判断，取消沿用 register_expired
                                   ELSE 'retired' END,
-          OLD.status, NEW.status, current_setting('ap.approval_id', true),
-          coalesce(current_setting('ap.actor', true), 'unknown'), current_setting('ap.reason', true));
+          OLD.status, NEW.status, nullif(current_setting('ap.approval_id', true), ''),
+          coalesce(nullif(current_setting('ap.actor', true), ''), 'unknown'), nullif(current_setting('ap.reason', true), ''));
   RETURN NEW;
 END $$;
 CREATE TRIGGER factors_transition BEFORE UPDATE OF status ON factors FOR EACH ROW EXECUTE FUNCTION ap.factors_transition();
 ```
 
-register 被拒绝或过期时，因子进入终态 `rejected`，trigger 写 `factor_events(register_rejected)`（spec v1.2；agents.md §5）。`rejected` 不在 live hash 索引内，同一表达式之后可以重新 propose，作为新因子行提交。
+register 被拒绝、部分批准时未被选中、过期或 run 被取消时，因子进入终态 `rejected`；trigger 写 `factor_events(register_rejected)`，trigger 按 `ap.actor` 的前缀 `system:` 判断：过期路径（`system:expiry`）与取消路径（`system:cancel`，spec v1.3.1）都写 `register_expired`，两者靠 `factor_events.actor` 区分（spec v1.3；agents.md §5）。被拒/未选中的迁移只在 `services.approvals.decide()` 的事务中发生，图节点不重复执行（spec v1.3.1）。`rejected` 不在 live hash 索引内，同一表达式之后可以重新 propose，作为新因子行提交。
 
 ### 3.3 approvals.status
 
@@ -966,7 +1046,8 @@ stateDiagram-v2
   [*] --> pending: interrupt / promote / retire / ops.propose
   pending --> approved: decide(approve)，approver（release_kill_switch 仅 admin），reason ≥ 10 字
   pending --> rejected: decide(reject)，reason ≥ 10 字
-  pending --> expired: ap.expire_approvals()（expires_at < now；scheduler 每 10 分钟，默认 7 天）→ resume(decision=expire)
+  pending --> expired: services.approvals.expire() → ap.expire_approval()（expires_at < now；scheduler 每 10 分钟，默认 168 小时）→ 研究型 run resume(decision=expire)
+  pending --> expired: run 被取消 → services.runs.cancel()（decided_by=system:cancel，reason=run_cancelled，不 resume；spec v1.3.1）
   approved --> [*]
   rejected --> [*]
   expired --> [*]
@@ -1028,7 +1109,7 @@ CREATE TRIGGER trials_no_truncate BEFORE TRUNCATE ON trials FOR EACH STATEMENT E
 REVOKE UPDATE, DELETE, TRUNCATE ON trials FROM ap_app, ap_tools, ap_readonly;
 ```
 
-同一组 trigger 用于 `factor_events`、`audit_log`、`trades`、`oms_events`、`data_snapshots`。trigger 是第二道防线（REVOKE 是第一道）；`ap_owner` 理论上可以 `ALTER TABLE … DISABLE TRIGGER`，因此这类操作必须写在 Alembic revision 里并经过评审，且 §5 的哈希链与库外锚点可以发现事后篡改。
+同一组 trigger（以及同样的 REVOKE）用于 `hypothesis_trials`、`factor_events`、`audit_log`、`trades`、`oms_events`、`data_snapshots`。trigger 是第二道防线（REVOKE 是第一道）；`ap_owner` 理论上可以 `ALTER TABLE … DISABLE TRIGGER`，因此这类操作必须写在 Alembic revision 里并经过评审，且 §5 的哈希链与库外锚点可以发现事后篡改。
 
 写入路径（PgLedger，tools-and-mcp.md §2.2）：
 
@@ -1041,7 +1122,7 @@ SELECT pg_advisory_xact_lock(hashtext('trial_cap:' || :day));
 SELECT count(*) FROM trials WHERE (created_at AT TIME ZONE 'Asia/Shanghai')::date = :day;   -- ≥ cap → E_BUDGET_DAILY
 -- append()：幂等
 INSERT INTO trials (…, idempotency_key) VALUES (…)
-ON CONFLICT (idempotency_key) DO NOTHING RETURNING id;   -- 无返回行时 SELECT id … WHERE idempotency_key = :k
+ON CONFLICT (idempotency_key) DO NOTHING RETURNING id;   -- 无返回行时 SELECT … WHERE idempotency_key = :k，原样返回第一次的结果（spec v1.3：复用，不新建）
 ```
 
 `release()` 只在未接触数据时调用：`UPDATE research_runs SET trials_used = trials_used - :n`（research_runs 不是只追加表）。
@@ -1055,7 +1136,7 @@ ON CONFLICT (idempotency_key) DO NOTHING RETURNING id;   -- 无返回行时 SELE
 | 是否计入 `backtest.run` 产生的 IS trial | **计入** Holm/BH 的 N（tools-and-mcp.md §3.6）；DSR 的 SR 方差**只用** `tool='factor.evaluate'` 的 ICIR（两种 SR 量纲不同，混算没有意义） | 每次回测也是一次"看数据" |
 | 是否计入 HOLDOUT trial | **不计入** IS 的 N。HOLDOUT 自成一族：在本 run 送检的 holdout 集合内做 Holm（agents.md §7） | HOLDOUT 结果不回流到 IS 检验；且 holdout 已经受"每个 hash 一次"约束 |
 | 查重命中（reused） | 不新增行，不计入 | 同一表达式、同一快照、同一 split 版本、同一 horizon 与 sample_every 的结果完全相同 |
-| CLI 封存窗口回测（`tool='cli_backtest'`） | **不计入** IS 的 N（窗口是 HOLDOUT/RESERVED）；但永久留在 ledger 并有审计 | spec v1.2 §5.7 |
+| CLI 封存窗口回测 / 封存回放（`tool IN ('cli_backtest','paper_replay')`） | **不计入** IS 的 N（窗口是 HOLDOUT/RESERVED）；但永久留在 ledger 并有审计 | spec v1.3 §5.7 |
 | 合成数据快照上的 trial | **计入**（保守） | spec "全局累计，永不清零"；如需区分，以后加过滤视图而不是删行 |
 | 时间点 | `id ≤ watermark` | 回放可复现 |
 
@@ -1104,7 +1185,7 @@ BEGIN
   NEW.chain_seq := coalesce(last.chain_seq, 0) + 1;              -- 链顺序在锁内分配，不依赖 id 的分配顺序
   NEW.prev_hash := coalesce(last.hash, '\x0000000000000000000000000000000000000000000000000000000000000000'::bytea);
   NEW.ts        := clock_timestamp();
-  NEW.hash      := digest(NEW.prev_hash || ap.audit_payload(NEW), 'sha256');
+  NEW.hash      := public.digest(NEW.prev_hash || ap.audit_payload(NEW), 'sha256');   -- 显式 schema：ap.expire_approval 以 search_path=ap 调用时也能找到 pgcrypto
   RETURN NEW;
 END $$;
 CREATE TRIGGER audit_chain BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION ap.audit_chain();
@@ -1259,7 +1340,7 @@ LIMIT 500;          -- 循环直到返回 < 500 行，再进入实时模式
 ## 8. LangGraph checkpoint（`lg` schema）
 
 - 建表：`PostgresSaver`/`AsyncPostgresSaver` 的 `setup()` 自建 `checkpoints`、`checkpoint_blobs`、`checkpoint_writes`、`checkpoint_migrations`。checkpointer 使用独立连接池，连接参数 `options='-c search_path=lg'`，使这些表落在 `lg` schema。`setup()` 不归 Alembic 管：部署步骤是 `alembic upgrade head` → `ap db setup-checkpointer`（幂等，内部调用 `setup()`）。Alembic 的 `env.py` 用 `include_schemas=False` + `include_object` 排除 `lg`，autogenerate 不会试图删除这些表。表名与列以安装的 `langgraph-checkpoint-postgres` 版本为准（**待 M4 核实**）。
-- 关系：`research_runs.thread_id = research_runs.id`（CHECK 保证），1 个 run 只有 1 个 thread，跨越多个 job（start、每个 gate 一次 resume、重试）。Monitor Graph 的 thread 为 `monitor:{date}`，没有 run 行。`lg` 表与 `ap` 表**没有外键**（库表由第三方管理，且写入时机不同）。
+- 关系：研究型 run 的 `research_runs.thread_id = research_runs.id`（CHECK 保证），1 个 run 只有 1 个 thread，跨越多个 job（start、每个 gate 一次 resume、重试）；interactive run 没有 thread，`thread_id IS NULL`（spec v1.3.1）。Monitor Graph 的 thread 为 `monitor:{date}`，没有 run 行。`lg` 表与 `ap` 表**没有外键**（库表由第三方管理，且写入时机不同）。
 - 一致性检查（每日）：
 
 ```sql
@@ -1309,7 +1390,7 @@ WHERE thread_id NOT LIKE 'monitor:%' AND NOT EXISTS (SELECT 1 FROM ap.research_r
 5. **枚举扩展**：`ALTER TYPE … ADD VALUE` 单独一个 revision，并在 `with op.get_context().autocommit_block():` 中执行。
 6. **大表在线变更**：加列先 nullable → 回填（分批 `UPDATE … WHERE id BETWEEN`，只追加表除外）→ `SET NOT NULL`；索引用 `CREATE INDEX CONCURRENTLY`（放在 autocommit_block）。
 7. **只追加表的数据修正**：禁止 UPDATE；需要修正时追加一条"更正记录"（例如 trials 新增 `supersedes_trial_id` 列，属于 schema 变更，走 ADR）。确实需要禁用 trigger 的迁移，同一 revision 内必须写 `audit_log(action='migration.disable_trigger')`。
-8. **权限**：每个新表的 revision 里同时写 GRANT/REVOKE（§0 的角色表），CI 中的 integration 测试检查 `ap_tools` 不能更新 `approvals.status`、任何角色不能 UPDATE `trials`。
+8. **权限**：初始 revision 写 `GRANT USAGE ON SCHEMA ap TO ap_app, ap_tools, ap_readonly`（没有它，角色看不到任何表）；每个新表的 revision 里同时写 GRANT/REVOKE（§0 的角色表），CI 中的 integration 测试检查 `ap_tools` 不能更新 `approvals.status`、任何角色不能 UPDATE `trials`。
 9. **CI**：integration job 中执行 `alembic upgrade head` → `alembic downgrade base`（遇到 irreversible 时降到它之前）→ `alembic upgrade head` → `alembic check`（模型与库一致）→ `ap db setup-checkpointer` 两次（幂等）。
 10. **Postgres 大版本升级前**：全量 `audit verify`，升级后再跑一次，确认 `jsonb::text` 的输出没有变化。
 
@@ -1320,6 +1401,10 @@ WHERE thread_id NOT LIKE 'monitor:%' AND NOT EXISTS (SELECT 1 FROM ap.research_r
 | 扩展项 | 本文位置 |
 |---|---|
 | `idempotency_keys`、`revoked_tokens`、`app_settings` | §2.1 |
+| `approval_items`（每个候选一行，含 `selected`）、`approvals.round` | §2.6 |
+| `hypothesis_trials` | §2.4 |
+| `trials.range_start/range_end` | §2.4 |
+| `splits.data_end` | §2.2 |
 | `approvals.version/requested_by/decided_at/self_approved/expires_at` | §2.6 |
 | `research_runs.kind/created_by/cancel_requested/version` | §2.3 |
 | jobs 状态与租约列 | §2.8、§6 |

@@ -1,6 +1,6 @@
 # AlphaPilot 架构总览
 
-> **状态**：草案（M0），等待评审 · **对应 spec 章节**：§3、§4、§5.1、§5.5–§5.7、§6、§7（主文档 `docs/superpowers/specs/2026-11-08-alphapilot-design.md`）· **最后更新**：2026-11-08（已对齐 spec v1.2）
+> **状态**：草案（M0），等待评审 · **对应 spec 章节**：§3、§4、§5.1、§5.5–§5.7、§6、§7（主文档 `docs/superpowers/specs/2026-11-08-alphapilot-design.md`）· **最后更新**：2026-11-08（已对齐 spec v1.3.1）
 >
 > 读者：新加入的工程师、面试官。本文按 C4 模型从外到内介绍系统（Context → Container → Component），再给出关键时序、依赖规则、部署视图和横切约定。**冲突时以 spec 为准**；细节以各 `docs/design/*.md` 为准，本文只做导航和汇总。标记 **⊕** 的内容是本文或其他设计文档对 spec 的扩展，需要回填到 spec。
 
@@ -66,8 +66,8 @@ flowchart LR
 |---|---|---|
 | 研究员 | 创建 run、查看时间线、发起 promote/retire（只创建审批） | JWT cookie；不能审批 |
 | 审批人 | 在审批中心做决定，理由必填；hard_fail 时不能批准 | 审批进入审计哈希链 |
-| 管理员 | 用户、API Key、kill-switch（`GET /ops/kill-switch`、`POST /ops/kill-switch/engage`、`POST /ops/kill-switch/release-request`）、手动调度（`POST /admin/jobs`、`POST /admin/schedules/daily/trigger`） | 解除 kill-switch 是单独的 admin 审批，还要求对账通过；CLI 访问 HOLDOUT / RESERVED 需要 admin 加 `--allow-sealed-window`（见 §2 CLI 信任边界） |
-| Claude Code 等 MCP 客户端 | 调用 research profile 工具，trial 计入全局 ledger；**看不到 holdout，也不能审批** | stdio 依靠本机进程权限；http 必须带 `X-API-Key` |
+| 管理员 | 用户、API Key、kill-switch（`GET /ops/kill-switch`、`POST /ops/kill-switch/engage`、`POST /ops/kill-switch/release-request`）、手动调度（`POST /admin/jobs`、`POST /admin/schedules/daily/trigger`） | 解除 kill-switch 是单独的 admin 审批，还要求对账通过；CLI 访问 HOLDOUT / RESERVED（封存回测或封存回放）需要 admin 加 `--allow-sealed-window`（见 §2 CLI 信任边界） |
+| Claude Code 等 MCP 客户端 | 调用 research profile 工具，trial 计入全局 ledger；**看不到 holdout，也不能审批** | stdio 依靠本机进程权限（内存存储下 actor 为 local 用户；Postgres 存储下由 `AP_API_KEY` 映射到用户，spec v1.3.1）；http 必须带 `X-API-Key` |
 | AKShare（东财、新浪） | 数据源，按“本地缓存 → 东财 → 新浪 → 合成数据”回退；收益只用新浪等比复权 | 不可信输入，入湖前做质量检查 |
 | DeepSeek API | 核心 LLM，Pro 做主力，Flash 做轻量（ADR-0008） | 密钥只在环境变量；`api.deepseek.com` 加入 `NO_PROXY` |
 | Anthropic API | 可选的备选与回退 | 同样受 run 级和每日美元上限约束 |
@@ -124,9 +124,9 @@ flowchart TB
 | 容器 | 技术 | 职责 | 不做什么 |
 |---|---|---|---|
 | web | nginx + React 19 SPA | 静态资源；`/api/` 反向代理；SSE location 关闭缓冲；屏蔽 `/metrics` | 不存状态 |
-| api | FastAPI、uvicorn（单 worker 进程） | 认证、RBAC、REST、SSE 分发（EventHub 单例 LISTEN）、写审批并投递 resume | **不跑图、不调 LLM、不算因子**；重活一律投递 job |
+| api | FastAPI、uvicorn（单 worker 进程） | 认证、RBAC、REST、SSE 分发（EventHub 单例 LISTEN）、记录审批决策并投递 resume（不创建 gate 审批） | **不跑图、不调 LLM、不算因子**；重活一律投递 job |
 | worker | asyncio + APScheduler 3.x | 领取 jobs；运行 Research / Monitor Graph、DailyPipeline、data.update、eval.run；scheduler 只在拿到 advisory lock 的实例上启动 | 不对外提供业务 HTTP（只有 `:9101/metrics`、`/healthz`） |
-| mcp | 官方 `mcp` SDK 2.x 的 `MCPServer`（v1 中叫 FastMCP） | 把 research / ops profile 的工具暴露给外部 Agent；会话映射到 `interactive` run | 不注册 internal 工具（`holdout.evaluate`、`registry.register`） |
+| mcp | 官方 `mcp` SDK 2.x 的 `MCPServer`（v1 中叫 FastMCP） | 把 research / ops profile 的工具暴露给外部 Agent；会话映射到 `interactive` run（`thread_id` 为 NULL）；调用 `registry.propose` 时由 services 调用 `ensure_pending` 创建 register 审批（“只由 gate 节点创建”的唯一例外，spec v1.3.1） | 不注册 internal 工具（`holdout.evaluate`、`registry.register`） |
 | postgres | Postgres 16 | 唯一状态存储；队列、事件、checkpoint、审计 | 不存市场行情明细 |
 | 数据湖 | Parquet + DuckDB（嵌入式库，不是服务） | `data/lake/{daily,adj_factor,index,universe,meta}/`；快照内容哈希写入 `data_snapshots` | 只有 worker 的 data.update 写入；其余进程只读 |
 
@@ -147,10 +147,10 @@ flowchart TB
 > **LISTEN 驱动**：一律使用 **psycopg 3**（`AsyncConnection.notifies()`），不引入其他驱动（已在 spec v1.2 解决）。`langgraph-checkpoint-postgres` 本身就依赖 psycopg 3；`api.md` §3.2 已同步修订。
 >
 > **CLI 信任边界**（spec §5.7、§8.3）：
-> - 本地模式（L）必须设置 `AP_LOCAL_USER`，它对应 users 表中的一个用户（初始化时用 `ap user create --role admin` 创建）；`decide()` 记录的 `decided_by` 就是这个用户，审计中标记 `channel=cli_local`。M3 的内存存储会自动创建 `usr_local`。
-> - `ap backtest run` 默认只评估 builtin 或 production 因子（`--factors builtin|production`），数据截断到当前 split 的 `is_end`；访问 HOLDOUT 或 RESERVED 需要 admin 身份加 `--allow-sealed-window`，同时写入 ledger（trial，`tool=cli_backtest`）和 audit_log。
-> - `ap trade paper --replay` 只能回放已上线的 strategy_version；`run_study`、`run_grid` 只能使用 IS 区间。
-> - 直接 import 内核库属于信任边界之外：这样得到的结果在 ledger 中没有 trial，不能注册，也不能 promote。
+> - 只有会写审批或审计的本地模式（L）命令（M3 及以后）才需要本地身份，M1 和 M2 的命令不需要。`AP_LOCAL_USER` 对应 users 表中的一个用户：内存存储（M2 的 MCP stdio、M3）下未设置时默认解析为自动创建的 `local` 用户，只有 Postgres 存储（M4 及以后）才必须设置（spec v1.3.1）；`decide()` 记录的 `decided_by` 就是这个用户，审计中标记 `channel=cli_local`。内存存储（M2 的 MCP stdio、M3）自动创建本地用户（`username=local`，id 为 `usr_` 加 ULID，角色为 admin，单人开发场景，spec v1.3.1）；M4 之后用 `ap user create --role admin` 创建真实用户。`AP_LOCAL_USER` 只供 CLI 本地模式使用；MCP stdio 不读取它：内存存储下 actor 为 local 用户，Postgres 存储下由 `AP_API_KEY` 映射到对应用户（spec v1.3.1）。
+> - `ap backtest run` 默认只评估 builtin 或 production 因子（`--factors builtin|production`），默认区间取 strategy.yaml 的 is_start/is_end；请求区间（包括 oos_* 段）与封存窗口重叠且没有加开关时直接拒绝（`SealedWindowError`），不做静默截断。访问 HOLDOUT 或 RESERVED 需要 admin 身份加 `--allow-sealed-window`，同时写入 ledger（trial，`tool=cli_backtest`，window 取最敏感的窗口并记录 range_start/range_end；区间与 HOLDOUT 有交集就填写 `holdout_window_id`，即使 window 记为 RESERVED）和 audit_log。
+> - `ap trade paper --replay` 和 `pipeline.daily` 的 `replay_range` 只能回放已上线的 strategy_version，默认只允许 FORWARD 区间；回放 HOLDOUT 或 RESERVED 时规则同 `ap backtest run`（admin 加 `--allow-sealed-window`，写 ledger（`tool=paper_replay`）和 audit_log）。CI 和演示只用合成快照或 FORWARD 区间。`run_study`、`run_grid` 只能使用 IS 区间。
+> - 直接 import 内核库属于信任边界之外：这样得到的结果在 ledger 中没有 trial，不能注册，也不能 promote。golden 测试同样直接 import 内核，属于信任边界**之外**，不受 `SealedWindowError` 约束，结果不能注册（spec v1.3.1）。
 
 ---
 
@@ -212,7 +212,7 @@ flowchart TB
 
 | 组件 | 关键接口 | 输入 → 输出 |
 |---|---|---|
-| `worker/handlers` | `handle(job) -> JobResult` | job payload → 调用图或流水线；interrupt 后在**事务**内 UPSERT approvals 并设 run=awaiting_approval（`api.md` §4.3） |
+| `worker/handlers` | `handle(job) -> JobResult` | job payload → 调用图或流水线；interrupt 后在**事务**内设 run=awaiting_approval（审批由 gate 节点通过 `ApprovalWriter.ensure_pending` 创建，worker 不写 approvals；`api.md` §4.3） |
 | `agents/research` | `build_research_graph(deps, checkpointer)` | goal + cfg → trials、candidates、报告、两次 interrupt（`agents.md` §1） |
 | `agents/monitor` | `build_monitor_graph(deps)` | 当日证据 → 日报 + `approvals(kind=ops_action)`；**不执行动作** |
 | `pipeline` | `DailyPipeline.run(trade_date, strategy_version)` | 数据 → 因子 → 模型 → 组合 → 订单 → 执行，任一步失败即停；步骤状态写 `pipeline_runs.steps` |
@@ -222,7 +222,7 @@ flowchart TB
 | `data` | `lake.read_*`、`snapshot.create()`、`quality.check()` | 外部数据源 → Parquet + 快照哈希 |
 | `trading` | `EventEngine`、`OMS`、`PositionBook`、`RiskEngine`、`PaperGateway` | 订单请求 → 回报、成交、持仓；对账；确定性 kill-switch |
 | `db` | `PgLedger`、`PgEventSink`、`ApprovalRepo`、`PgLlmCache` … | 实现上层定义的 Protocol；SQLAlchemy 2 + psycopg 3 |
-| `services` ⊕ | `approvals.decide()`、`runs.create()`、`factors.request_promote()` | 跨表事务、幂等、审计、self_approved 判定（`api.md` §0） |
+| `services` ⊕ | `approvals.decide()`、`approvals.expire()`、`runs.create()`、`runs.cancel()`、`factors.request_promote()` | 跨表事务、幂等、审计、self_approved 判定（`api.md` §0） |
 
 **端口与实现（Ports & Adapters）**：端口（Protocol）定义在**使用它的一层**，例如 `TrialLedger` 在 `tools/context.py`，`EventSink` 在 `agents/common/events.py`（事件 payload 的 schema 本身定义在 `core/events.py`），`CacheStore` 在 `llm/cache.py`，`PipelineStore` 在 `pipeline/`。`db/` 提供 Postgres 实现，测试提供内存实现。由 `worker`、`api`、`mcp`、`cli` 这些**组合根**负责注入。因此 M2 可以先用内存 ledger 交付工具层，M4 再换成 Postgres，内核和工具代码不用改。
 
@@ -265,28 +265,30 @@ sequenceDiagram
         G->>T: stats.correct（从全局 ledger 读 N，算 Holm / BH / DSR）
         Note over G: critic 确定性判定 hard_fail 与路由
     end
+    G->>PG: gate 节点：ApprovalWriter.ensure_pending(run_id, holdout, round)（幂等）<br/>approvals(holdout, pending, expires_at=+cfg.approval.ttl_hours) + audit
     G-->>W: interrupt(gate_holdout, 候选卡片)
-    W->>PG: 事务：UPSERT approvals(holdout, pending, expires_at=+7 天) + run=awaiting_approval<br/>+ agent_events(interrupt) + audit，job 成功结束
+    W->>PG: 事务：run=awaiting_approval + agent_events(interrupt)，job 成功结束（worker 不写 approvals）
     PG-->>API: NOTIFY → SSE 推送 interrupt 和 status
-    Note over PG,W: 审批过期：scheduler 每 10 分钟扫描，pending 且已过 expires_at 的置为 expired，<br/>投递 resume(decision=expire)，图走拒绝分支（holdout_declined / register_declined），run 最终 completed
+    Note over PG,W: 审批过期：scheduler 每 10 分钟扫描，调用 services.approvals.expire()：expired + decided_by=system:expiry + 系统 reason，<br/>register 的候选全部改为 rejected，写审计，投递 resume(decision=expire, unique_key=research.resume:{approval_id})，<br/>图走拒绝分支（holdout_declined / register_declined），run 最终 completed
 
     AP->>WEB: 审批中心选择 ≤ holdout_limit 个候选并填写理由
     WEB->>API: POST /approvals/{id}/decision（If-Match）
     API->>PG: 事务：approvals=approved + audit + jobs(research.resume:{approval_id})
     W->>PG: 领取 resume job
-    W->>G: astream(Command(resume=decision), thread_id=run_id)
+    W->>G: astream(Command(resume={interrupt_id: ResumePayload}), thread_id=run_id)
     G->>T: holdout.evaluate(approval_id)（internal profile）
     T->>PG: INSERT trials(window=HOLDOUT, evidence_level=PSEUDO_OOS)
     G->>T: backtest.run（IS 与 HOLDOUT，成本后）
     G->>L: report（reporter 只写文字和占位符）
     Note over G: faithfulness：渲染占位符 + verify_numbers<br/>失败则重写 1 次，仍失败则换确定性兜底报告
-    G->>T: registry.propose（factors=candidate）
+    G->>T: gate_register 节点调用 registry.propose（factors=candidate）
+    T->>PG: propose 内部调用 ApprovalWriter.ensure_pending(run_id, register, round) → approvals(register, pending)<br/>重跑命中已有审批时直接返回，不修改 factors
     G-->>W: interrupt(gate_register, 报告 + 候选)
-    W->>PG: 事务：approvals(register, pending) + run=awaiting_approval
+    W->>PG: 事务：run=awaiting_approval
 
     AP->>API: POST /approvals/{id}/decision
-    API->>PG: approvals=approved + audit + jobs(research.resume)
-    W->>G: astream(Command(resume=decision))
+    API->>PG: approvals=approved（未选中的候选改为 rejected）+ audit + jobs(research.resume:{approval_id})
+    W->>G: astream(Command(resume={interrupt_id: ResumePayload}))
     G->>T: registry.register(approval_id)（工具自己核对审批状态）
     T->>PG: factors=approved + factor_events
     G-->>W: 到达 END 节点
@@ -295,10 +297,10 @@ sequenceDiagram
 ```
 
 要点：
-- `thread_id = run_id`。一个 run 会跨越多个 job（1 次 start、每个 gate 1 次 resume、加上重试），但始终只有一个 thread。
-- **审批记录由 worker 在图返回 interrupt 之后写入**，不在 gate 节点里写，因为节点恢复时会从头重跑（`api.md` §4.3、`agents.md` §5.1 都要求幂等）。
-- 任何一个 gate 被拒绝或过期都会走向拒绝分支（`holdout_declined` 或 `register_declined`），run 最终为 `completed`，不会是 failed（`agents.md` §5.4）。过期由 scheduler 每 10 分钟扫描一次，默认 7 天，状态置为 `expired` 后同样投递 resume（`decision=expire`）。
-- 审批决策契约：API 输入 `decision: "approve"|"reject"`、`reason`、`selected_candidate_keys`（canonical_hash 前 12 位）、`names`（只用于 register）；resume payload 的 `decision ∈ {approve, reject, expire}`。register 被拒时，因子进入终态 `rejected`，写 `factor_events(register_rejected)`。
+- 研究型 run 的 `thread_id = run_id`；interactive run 的 `thread_id` 为 NULL（spec v1.3.1）。一个研究型 run 会跨越多个 job（1 次 start、每个 gate 1 次 resume、加上重试），但始终只有一个 thread。
+- **holdout 和 register 审批只由 gate 节点创建**：调用 `ApprovalWriter.ensure_pending(run_id, gate, round)`，按 `(run, gate, round)` 幂等，节点恢复时从头重跑也不会重复插入；worker 和 API 不 UPSERT 审批（spec v1.3）。register gate 内部调用 `registry.propose`，propose 再调用 `ensure_pending`。唯一例外是 interactive run：register 审批在 MCP 调用 `registry.propose` 时由 services 调用 `ensure_pending` 创建（spec v1.3.1）。审批唯一性只由 `(run_id, gate, round)` 保证。
+- 任何一个 gate 被拒绝或过期都会走向拒绝分支（`holdout_declined` 或 `register_declined`），run 最终为 `completed`，不会是 failed（`agents.md` §5.4）。过期由 scheduler 每 10 分钟扫描一次，调用 `services.approvals.expire()`；TTL 只有一个来源：`app_settings` 中的 `approval.ttl_hours`（默认 168）；run 类审批以创建 run 时复制进 cfg 的快照为准，promote、retire、ops_action 在创建审批时读取当前值写入 `expires_at`（spec v1.3.1）。expire 置 `expired`、`decided_by=system:expiry`、由系统写入 reason，register 审批的候选全部改为 rejected（`register_expired`），写审计后投递 resume（`decision=expire`，`unique_key=research.resume:{approval_id}`）。interactive run（MCP 来源）没有 thread，decide 和 expire 都由 services 直接迁移状态，不投递 resume。取消 run（`services.runs.cancel()`，单事务）时，不论 run 处于什么状态，名下所有 pending 审批都改为 `expired`，`decided_by=system:cancel`、`reason=run_cancelled`（`ApprovalOut.decision.decision` 同样为 `"expire"`，与超时过期只靠 `decided_by` 区分），register 中的候选改为 rejected（事件沿用 `register_expired`，审计沿用 `approval.expire`，都靠 actor 区分），不投递 resume（spec v1.3.1）。gate_register 重跑时 propose 命中同一 `(run_id, gate, round)` 的已有审批，直接返回，不修改 factors。
+- 审批决策契约：API 输入 `decision: "approve"|"reject"`、`reason`、`selected_candidate_keys`（canonical_hash 前 12 位）、`names`（只用于 register）；resume payload 的 `decision ∈ {approve, reject, expire}`。register 被拒时，因子进入终态 `rejected`，写 `factor_events(register_rejected)`；部分批准时，未选中的候选同样改为 rejected，释放 live hash；这个动作只在 `services.approvals.decide()` 的事务中执行，图节点不重复执行（spec v1.3.1）。API 的 `selected_candidate_keys` 在数据库中对应 `approval_items.selected`（boolean）。
 
 ### 4.2 SSE 订阅与断线补发
 
@@ -388,6 +390,7 @@ sequenceDiagram
 
 - data.update 最终失败（dead）时：生成 P1 告警，**不投递** pipeline（spec §11：跳过当天），但仍投递 monitor.daily（`upstream_status=data_failed`），让日报如实记录这一天。
 - 每一步都可以安全重入：快照哈希去重、订单号确定、`pipeline_runs.steps` 记录已完成的步骤，重跑时跳过。
+- replay 模式：`replay_range` 默认只允许落在 FORWARD 区间（t > split.data_end 且晚于相关因子或策略的批准时间）；与 HOLDOUT 或 RESERVED 重叠时要求 admin 加 `allow_sealed_window`，写 ledger（trial，`tool=paper_replay`，`idempotency_key=replay:{user_id}:{strategy_version}:{from}:{to}`）和 audit_log，否则 `SealedWindowError`。
 
 ### 4.4 因子 promote 生成新的 strategy_version
 
@@ -407,8 +410,8 @@ sequenceDiagram
     API->>SVC: factors.request_promote()
     SVC->>PG: 校验 factor.status=approved，来源快照 is_synthetic=false
     SVC->>PG: 计算 strategy_diff（当前版本因子集合 ∪ {f}）
-    SVC->>PG: 事务：approvals(promote, pending, payload={factor_id, strategy_diff}) + audit
-    API-->>R: 201 {approval_id}
+    SVC->>PG: 事务：approvals(promote, pending, payload={factor_id, strategy_diff}, expires_at=now+app_settings.approval.ttl_hours) + audit
+    API-->>R: 202 ApprovalOut（kind=promote）
 
     A->>API: POST /approvals/{id}/decision {approve, reason}（If-Match）
     API->>SVC: approvals.decide()
@@ -488,19 +491,23 @@ sequenceDiagram
     S-->>CC: research 工具（factor_evaluate 等），不含 holdout 和 register
     CC->>S: tools/call factor_evaluate {"expr": "-ts_std(ret, 20)"}
     S->>R: tool_context(session)
-    R->>PG: 首次调用：INSERT research_runs(kind=interactive, max_trials=20)
-    R-->>S: ToolContext(actor=mcp-client:stdio:<user>, profile=research)
+    R->>PG: 首次调用：INSERT research_runs(kind=interactive, thread_id=NULL, max_trials=20)
+    R-->>S: ToolContext(actor=mcp-client:stdio:<user>, profile=research)<br/>user：内存存储下为 local 用户；Postgres 存储下由 AP_API_KEY 映射（不读 AP_LOCAL_USER）
     S->>GW: call("factor.evaluate", params, ctx)
     GW->>GD: profile 检查、参数校验、G1 数据截止、G6 速率
     GW->>Q: validate → canonical_hash，ledger.find（重复则 reused=true，不计 trial）
     GW->>PG: ledger.reserve()：run 级、API key 日上限、项目日上限
-    GW->>Q: 在 IS 视图上求值，Rank IC、t、p、前后半段、覆盖率、lookahead_test、max_corr
+    GW->>Q: 在 IS 视图上求值，Rank IC、t、p、前后半段、覆盖率、lookahead_test、max_corr（对 Agent 和 MCP 只返回数值；相关因子标识只在对方是 production、基线或本 run 候选时给出，否则为 library_factor）
     GW->>PG: ledger.append()：INSERT trials(actor=mcp-client)，计入全局 N
     GW->>GD: G5 输出脱敏（日期 → [date]，代码 → [code]）
     GW->>PG: agent_events(tool) + 计数器
     GW-->>S: ToolResult(ok=true, data=metrics)
     S-->>CC: CallToolResult（structuredContent）
     Note over CC,S: 预算用完时 GuardrailError → ToolError → isError=true，<br/>同时写 agent_events(guardrail) 和 audit_log
+    CC->>S: tools/call registry_propose {候选}
+    S->>GW: call("registry.propose", params, ctx)
+    GW->>PG: services 调用 ApprovalWriter.ensure_pending(run_id, register, round)<br/>approvals(register, pending, expires_at 取 run cfg 快照) + audit；每次 propose round 加 1
+    Note over GW,PG: 这是“审批只由 gate 节点创建”的唯一例外（spec v1.3.1）；<br/>决策时由 services 直接迁移状态，不投递 resume（interactive run 没有 thread）
 ```
 
 ---
@@ -749,9 +756,8 @@ volumes: { pgdata: {}, lake: {}, outputs: {} }
 | `ANTHROPIC_API_KEY` | —（可选） | 不设时回退链自动跳过 anthropic，并记一条事件 | worker |
 | `OLLAMA_BASE_URL` | `http://localhost:11434/v1`（容器内为 `http://host.docker.internal:11434/v1`） | 本地模型 | worker |
 | `AP_JWT_KEYS` | —（prod 必填） | JSON 列表 `[{"kid","secret"}]`，第一个用于签发（`api.md` §1.1） | api |
-| `AP_API_URL`、`AP_API_KEY` | `http://localhost:8000`、— | CLI 的 H 模式；MCP stdio 用来确定 actor | cli、mcp |
-| `AP_MCP_USER` | 当前 OS 用户 | stdio 模式下的 actor 名（`tools-and-mcp.md` §5.3） | mcp |
-| `AP_LOCAL_USER` | —（本地模式必填） | CLI 本地模式（L）的身份，对应 users 表中的用户；审计标记 `channel=cli_local`。M3 内存存储自动创建 `usr_local` | cli |
+| `AP_API_URL`、`AP_API_KEY` | `http://localhost:8000`、— | CLI 的 H 模式；MCP stdio 在 Postgres 存储（M4 及以后）下用 `AP_API_KEY` 映射到用户、确定 actor，内存存储下 actor 为自动创建的 local 用户（spec v1.3.1） | cli、mcp |
+| `AP_LOCAL_USER` | —（内存存储下未设置时默认解析为 `local` 用户；Postgres 存储（M4 及以后）写审批或审计的本地命令必填；M1、M2 命令不需要） | CLI 本地模式的身份，对应 users 表中的用户；审计标记 `channel=cli_local`。内存存储（M2 的 MCP stdio、M3）自动创建 `username=local` 的用户（id 为 `usr_` 加 ULID，角色 admin），未设置时默认解析为它（spec v1.3.1）；M4 之后用 `ap user create` 创建。**MCP stdio 不读取这个变量** | cli |
 | `AP_REQUIRE_GOLDEN` | `0` | `1` 时缺少 qtc 缓存的 golden 测试改为失败；M1 验收命令必须带上 | 测试 |
 | `AP_WORKER_CONCURRENCY` | `4` | worker 槽位总数 | worker |
 | `AP_WORKER_GRACE_S` | `25` | 优雅退出等待时间 | worker |
@@ -781,7 +787,7 @@ uv run ap mcp serve --profile research --transport http --port 8765   # 可选
 ```
 
 - `.env` 由 pydantic-settings 自动读取；`.env.example` 列出 §6.2 中的全部变量。
-- 离线联调：`AP_OFFLINE=1 AP_LLM_DEFAULT=fake:scripted uv run ap research "低波动+动量反转" --interactive`，不需要 Postgres（M3 的内存存储，会自动创建 `usr_local` 作为 `AP_LOCAL_USER`）。
+- 离线联调：`AP_OFFLINE=1 AP_LLM_DEFAULT=fake:scripted uv run ap research "低波动+动量反转" --interactive`，不需要 Postgres（M3 的内存存储，会自动创建 `username=local`、角色为 admin 的本地用户；未设置 `AP_LOCAL_USER` 时默认解析为这个用户）。
 - 本机 Ollama：`AP_LLM_DEFAULT=ollama:qwen3.5`，或者用 `--llm coder=ollama:qwen3.5` 只替换某个角色。
 
 ---
@@ -874,7 +880,7 @@ AlphaPilotError
 
 | 对象 | 格式 | 生成方 |
 |---|---|---|
-| research run | `run_<ULID>`，`thread_id = run_id` | `core.ids.new_id("run")` |
+| research run | `run_<ULID>`，`thread_id = run_id`（interactive run 的 `thread_id` 为 NULL） | `core.ids.new_id("run")` |
 | approval | `apv_<ULID>` | 同上 |
 | backtest | `bt_<ULID>` | 同上 |
 | data snapshot | `snap_<ULID>`；另有内容哈希 `sha256` | 同上 |
@@ -889,6 +895,7 @@ AlphaPilotError
 | canonical_hash | AST 规范化后的 `sha256` 十六进制；候选 key 取前 12 位 | `quant.dsl` |
 | LLM 缓存键 | `sha256(provider, model, messages, schema, params)` | `llm/cache` |
 | job unique_key | `{kind}:{业务键}`，例如 `data.update:2026-11-06`、`research.resume:{approval_id}` | 投递方 |
+| trial idempotency_key | 只认 spec §5.6 trials 行那一份：`run:{run_id}:eval:{canonical_hash}:{split_id}:{horizon}:{sample_every}`、`run:{run_id}:bt:{canonical_hash}:{window}`、`run:{run_id}:ho:{canonical_hash}`、`cli:{user_id}:{config_hash}:{from}:{to}`、`replay:{user_id}:{strategy_version}:{from}:{to}`；重复执行直接复用已有记录 | tools / services |
 
 ULID 用 `python-ulid` 的单调生成器，大写 Crockford base32，按时间可排序。对外展示时不截断。
 

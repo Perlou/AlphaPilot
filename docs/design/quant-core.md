@@ -1,7 +1,7 @@
 # 内核层详细设计（data / quant / trading / pipeline）与 qtc 迁移方案
 
 > 状态：**草案，待评审** · 对应 spec：§5.2（内核层）、§5.1（目录）、§7（离线、性能）、§8.6–8.7（合成数据、偏差披露）、§9（unit / golden）、§10 M1/M6/M7
-> 最后更新：2026-11-08（已对齐 spec v1.2）
+> 最后更新：2026-11-08（已对齐 spec v1.3.1）
 > 上游：`docs/superpowers/specs/2026-11-08-alphapilot-design.md`（冲突时以 spec 为准）。相关：ADR-0003、ADR-0006、`testing-and-evals.md` §4（golden）、`tools-and-mcp.md` §2.2（TrialLedger）、`agents.md` §1.2（SampleSplit）。
 > 标注约定：**〔核实〕** = 已在 qtc 源码中逐行确认；**〔待 M1 核实〕** = 设计推断，迁移时需要再确认；**⊕** = spec 未写、本文增补。
 
@@ -640,7 +640,7 @@ def compile_to_factor(expr: str, *, name: str, family: str = "", description: st
 def register_dsl_factors(registry: FactorRegistry, items: Iterable[DslFactorRow]) -> None: ...
 ```
 
-- 因子名规则：`^[a-z][a-z0-9_]{2,40}$`（registry 原有正则更宽），DSL 因子前缀 `dsl_`，与内置因子名冲突时报错（`overwrite=False`）。
+- 因子名规则（spec v1.3）：正则 `^[a-z][a-z0-9_]{2,40}$`（registry 原有正则更宽）**只约束 DSL 因子**，不要求 `dsl_` 前缀（如 `lowvol_20` 合法），来源统一记录在 `kind` 字段（builtin/dsl，spec v1.3.1；不使用 `source`）；builtin 因子（ep、bp 等）在 registry 与数据库两层都豁免该正则。与内置因子名冲突时报错（`overwrite=False`）。
 - **谁调用**：`pipeline.strategy_version.load_factor_set(sv)` 在每次流水线 / 回测开始时，从 strategy_version 的不可变 `factor_set`（包含 expr 与 canonical_hash）重建一个**本次运行专用**的 `FactorRegistry`（`default_registry()` + DSL 因子），不使用全局单例。DB 读取在 pipeline 的调用方完成，内核只接收 `DslFactorRow` 列表。
 - 方向：DSL 因子的方向已经写在表达式里（"值越大越好"），不额外存 sign。
 - 预热：`FactorContext` 构造时检查 `panel` 在第一个调仓日之前至少有 `lookback` 个交易日，否则抛 `PipelineError`。
@@ -664,6 +664,8 @@ def quantile_labels(factor: pd.Series, n_groups: int = 5) -> pd.Series: ...
 def quantile_returns(factor: pd.DataFrame, ret: pd.DataFrame, n_groups: int = 5, min_obs: int = 30) -> pd.DataFrame: ...  # 列 1..n + "long_short"
 def coverage(factor: pd.DataFrame, mask: pd.DataFrame) -> float: ...                       ⊕
 def mean_cs_corr(a: pd.DataFrame, b: pd.DataFrame, method: Literal["spearman", "pearson"] = "spearman") -> float: ...  ⊕
+# ↑ 内核按真实因子名计算 max_corr / max_corr_with；面向 Agent/MCP 的脱敏（spec v1.3）在 tools 层完成：max_corr 只返回数值，
+#   相关因子标识只在对方是 production/基线因子或本 run 候选时给出，否则写 "library_factor"；research.trials 对 MCP 不返回 max_corr_with
 
 # stats/performance.py
 TRADING_DAYS: Final = 252
@@ -707,8 +709,8 @@ def correct(targets: Sequence[int], ledger_p: Mapping[int, float], ledger_sr: Ma
 FactorFn = Callable[["FactorContext"], pd.DataFrame]
 @dataclass(frozen=True)
 class FactorSpec:
-    name: str; fn: FactorFn; category: str = ""; description: str = ""; source: str = ""
-    kind: Literal["builtin", "python", "dsl"] = "python"           ⊕
+    name: str; fn: FactorFn; category: str = ""; description: str = ""; source: str = ""   # source 沿用 qtc，只是出处备注（如 "Phase 14"），不是来源分类
+    kind: Literal["builtin", "python", "dsl"] = "python"           ⊕  # 来源分类字段（spec v1.3.1 统一用 kind）；对外（DB/API/MCP）只出现 builtin/dsl
     expr: str | None = None; canonical_hash: str | None = None; lookback: int | None = None; factor_id: int | None = None
 class FactorRegistry:
     def register(self, name: str, *, category: str = "", description: str = "", source: str = "",
@@ -824,6 +826,7 @@ def factor_quantile_backtest(factor: pd.DataFrame, period_ret: pd.DataFrame, n_q
 - `MonthlyBacktester` 名字保留（golden、文档引用），但它对调仓频率是通用的：周频（horizon=5）时 `periods_per_year` 由调仓日间隔推出，传给 `perf_summary`。
 - 已知简化（保留并在报告中披露）：向量化回测按比例费率扣费，**不含最低佣金 5 元**；逐笔费用见 `LotOrderPlanner`。
 - `factor_topn_backtest` = 用因子值作 score 的 `MonthlyBacktester(TopNPortfolio(n_top, max_weight=max(0.1, 1/n_top)))`。
+- **HOLDOUT 回测前置校验在工具层，不在内核**（spec v1.3.1）：`backtest.run(window=HOLDOUT)` 要求同一 `holdout_window_id` 下该 `canonical_hash` 已有一条 `holdout.evaluate` trial，否则拒绝、不写 trial（见 `tools-and-mcp.md`、`data-model.md` §2.4）。内核 `factor_topn_backtest` 本身不知道窗口，只按调用方传入的区间计算。
 
 ---
 
@@ -840,6 +843,7 @@ def factor_quantile_backtest(factor: pd.DataFrame, period_ret: pd.DataFrame, n_q
 ```python
 class Window(StrEnum):
     IS = "IS"; EMBARGO = "EMBARGO"; HOLDOUT = "HOLDOUT"; RESERVED = "RESERVED"; FORWARD = "FORWARD"
+    # 内核分类用；trials.window 只取 IS / HOLDOUT / RESERVED（FORWARD 不写 trials，EMBARGO 不单独成 trial）——spec v1.3
 
 @dataclass(frozen=True)
 class SampleSplit:
@@ -848,7 +852,8 @@ class SampleSplit:
     embargo_days: int                   # 交易日；holdout 的第一个信号日至少在 is_end 之后 embargo_days 个交易日
     holdout_start: date                 # 名义起点（日历日）
     holdout_end: date                   # 最后一个 holdout 信号日的上界；其标签必须在数据范围内实现
-    forward_start: date | None = None   # 因子批准日之后的第一个交易日；None = 尚未批准（按因子设置，不按 run）
+    data_end: date                      # spec v1.3：创建该 split 版本时数据的最后一天；RESERVED = (holdout_end, data_end]
+    forward_start: date | None = None   # max(data_end, 批准日) 之后的第一个交易日；None = 尚未批准（按因子/策略设置，不按 run；builtin 只看 data_end）
     split_id: str = "custom"            # 切分版本（spec v1.2）；每条 trial 都记录它，对应 data-model.md §2.2 的 splits 表
     @property
     def holdout_window_id(self) -> str: ...       # f"ho:{holdout_start}:{holdout_end}"；与 split_id 一一对应（各版本 holdout 不重叠）
@@ -869,15 +874,15 @@ def make_split(split_id: str | Mapping[str, Any], *, calendar: pd.DatetimeIndex,
 区间语义（交易日口径）：
 
 ```
- is_start ─────── IS ─────── is_end │ EMBARGO（embargo_days 个交易日）│ ── HOLDOUT ── holdout_end │ RESERVED │ forward_start ── FORWARD ──▶
+ is_start ─────── IS ─────── is_end │ EMBARGO（embargo_days 个交易日）│ ── HOLDOUT ── holdout_end │ RESERVED │ data_end │ FORWARD（t > data_end 且 t > 批准时间）──▶
    IS 信号日：label_safe(..., end=is_end)           holdout 信号日从 embargo 之后开始，且 label_safe(..., end=数据末日)
 ```
 
 - **IS**：Agent 与 research profile 工具可见（G1 截断到 `is_end`，标签再按 `label_safe` 去掉跨界期）。在 qtc 日历上，`label_safe` 与 09 课的 `[:-1]` 结果**完全相同**（都是 170 期，见上），所以 golden 可以直接复现。
 - **EMBARGO**：IS 工具不可见，也不作为 holdout 样本；用于隔离特征自相关。
-- **HOLDOUT**：需要审批、每个 canonical_hash 在同一 split 版本（即同一 `holdout_window_id`）下只能用一次。
-- **RESERVED** ⊕：`holdout_end` 之后、因子批准之前已经存在的历史数据。它不是 IS（Agent 不可见），也不是 FORWARD（批准之前就已存在，可能被反复看过）。研究阶段任何人都不能使用；CLI 只有 admin 加 `--allow-sealed-window` 才能访问（§12.3）。M6 数据刷新到 2026 后，这一段会变长，可以作为**下一个 split 版本的 holdout 窗口**。（spec 问题 S5，已在 spec v1.2 解决：spec §2 已定义 RESERVED。）
-- **FORWARD**：`forward_start = 批准日之后的第一个交易日`，按因子记录（`factors.approved_at`），evidence_level 只有在这里才可能是 `TRUE_OOS`。
+- **HOLDOUT**：需要审批、每个 canonical_hash 在同一 split 版本（即同一 `holdout_window_id`）下只能用一次。`backtest.run(window=HOLDOUT)` 必须在同一窗口已有该 hash 的 `holdout.evaluate` trial 之后才允许（spec v1.3.1，工具层校验）。封存回测或回放的区间只要与 HOLDOUT 有交集，trial 就填写 `holdout_window_id`，即使 `window` 记为 RESERVED。
+- **RESERVED** ⊕：`(holdout_end, split.data_end]`，其中 `split.data_end` 是创建该 split 版本时数据的最后一天（spec v1.3）。它不是 IS（Agent 不可见），也不是 FORWARD（建立 split 时就已存在，可能被反复看过）。研究阶段任何人都不能使用；CLI 只有 admin 加 `--allow-sealed-window` 才能访问（§12.3）。M6 数据刷新到 2026 后，这一段会变长，可以作为**下一个 split 版本的 holdout 窗口**。（spec 问题 S5，已在 spec v1.2 解决：spec §2 已定义 RESERVED。）
+- **FORWARD**：t > `split.data_end` 且 t > 相关因子或策略的批准时间（`factors.approved_at`；builtin 因子没有 `approved_at`，只看 `data_end`），evidence_level 只有在这里才可能是 `TRUE_OOS`。FORWARD 属于模拟盘与监控范畴，**不写入 trials 表**（spec v1.3）。
 
 **切分版本（spec v1.2）**：切分方案带版本号 `split_id`，每个版本是 `splits` 表中的一行（data-model.md §2.2），**不可变**，每个版本有自己独立的 holdout 窗口；每条 trial 记录 `split_id`。数据刷新后窗口**不自动滑动**，而是新建 split 版本；旧版本的 trial 仍计入全局 N。版本定义（`configs/research.yaml: splits`；run 只能选择已登记的版本，不能临时覆盖起止日）：
 
@@ -886,12 +891,13 @@ splits:
   default: qtc09
   versions:
     qtc09:        # 由 ap data import-qtc 作为 split 版本导入；M1–M5 默认，也是 golden 使用的版本
-      {is_start: 2019-07-01, is_end: 2022-12-31, embargo_days: 0, holdout_start: 2023-01-01, holdout_end: 2025-02-14}
+      # data_end: auto = 导入数据的最后一天，预期值 2025-02-28（spec v1.3.1）；RESERVED = (2025-02-14, 2025-02-28]
+      {is_start: 2019-07-01, is_end: 2022-12-31, embargo_days: 0, holdout_start: 2023-01-01, holdout_end: 2025-02-14, data_end: auto}
     v2_refresh:   # M6 数据刷新后新建（holdout 只能取 2025-02-14 之后新刷新的数据；holdout_end 按 auto 规则在创建时固定）
-      {is_start: 2019-07-01, is_end: 2024-12-31, embargo_days: 5, holdout_start: 2025-03-01, holdout_end: auto}
+      {is_start: 2019-07-01, is_end: 2024-12-31, embargo_days: 5, holdout_start: 2025-03-01, holdout_end: auto, data_end: auto}
 ```
 
-**S6 定稿**（spec 问题 S6，已在 spec v1.2 解决）：去掉原草稿中与 `qtc09` 共用 holdout 窗口、只差 `embargo_days=5` 的 `v1` 预设。规则是**各 split 版本的 HOLDOUT 窗口互不重叠**（`splits` 表的排他约束），所以换一个版本不能重新看同一段 holdout，"每个表达式只能用一次"按 split 版本判定即可成立；`holdout_window_id` 与 `split_id` 一一对应。新版本的 `embargo_days` 默认 5；`qtc09` 保持 0，以便与 09 课逐期一致。`auto` 规则：`holdout_end = 数据末日之前第 (horizon + 5) 个交易日`，在创建版本时算出并写死。
+**S6 定稿**（spec 问题 S6，已在 spec v1.2 解决）：去掉原草稿中与 `qtc09` 共用 holdout 窗口、只差 `embargo_days=5` 的 `v1` 预设。规则是**各 split 版本的 HOLDOUT 窗口互不重叠**（`splits` 表的排他约束），所以换一个版本不能重新看同一段 holdout，"每个表达式只能用一次"按 split 版本判定即可成立；`holdout_window_id` 与 `split_id` 一一对应。新版本的 `embargo_days` 默认 5；`qtc09` 保持 0，以便与 09 课逐期一致。`auto` 规则：`holdout_end = 数据末日之前第 (horizon + 5) 个交易日`，`data_end = 创建版本时数据的最后一天`（spec v1.3），都在创建版本时算出并写死。
 
 ### 12.2 研究编排
 
@@ -921,22 +927,22 @@ def forward_returns(panel: FactorPanel, dates: pd.DatetimeIndex, h: int) -> pd.D
 def bench_period_returns(panel: FactorPanel, dates: pd.DatetimeIndex, name: str = "hs300") -> pd.Series: ...
 ```
 
-`StrategyConfig` 迁到 `quant/config.py`，字段与 `config/strategy.yaml` 完全一致〔核实〕（name、factors、neutralize、model、train_window=36、min_train=10、retrain_every=1、n_top=20、weighting、max_weight=0.10、max_turnover=0.5、capital=1e6、min_order_value=3000、slippage=0.001、cost_multiplier=1.0、is_start=2020-01-01、is_end=2022-12-31、oos_start=2023-01-01、oos_end=2024-12-31、seed=42）。注意它的 IS/OOS（月度策略研究）与 §12.1 的 SampleSplit（Agent 因子研究）是**两套**切分，前者只用于 `ap backtest run` 与 golden；`ap backtest run` 默认仍受 §12.3 的 `is_end` 截断约束。研究默认的 `horizon=5`、`sample_every=5` 属于 ResearchCfg，与这里的月度调仓无关：生产调仓频率由 `strategy.yaml` 单独配置（默认月度）。`run_manifest`/`code_fingerprint` 迁到 `core/manifest.py`，指纹范围从"mini_quant 包"改为 `alphapilot` 包。
+`StrategyConfig` 迁到 `quant/config.py`，字段与 `config/strategy.yaml` 完全一致〔核实〕（name、factors、neutralize、model、train_window=36、min_train=10、retrain_every=1、n_top=20、weighting、max_weight=0.10、max_turnover=0.5、capital=1e6、min_order_value=3000、slippage=0.001、cost_multiplier=1.0、is_start=2020-01-01、is_end=2022-12-31、oos_start=2023-01-01、oos_end=2024-12-31、seed=42）。注意它的 IS/OOS（月度策略研究）与 §12.1 的 SampleSplit（Agent 因子研究）是**两套**切分，前者只用于 `ap backtest run` 与 golden；`ap backtest run` 默认区间取 `is_start/is_end`，与封存窗口重叠即拒绝（§12.3）。`load_config()` 只校验 `is_*` 字段；`oos_*` 字段只在封存模式（`--allow-sealed-window`）下使用（spec v1.3）。研究默认的 `horizon=5`、`sample_every=5` 属于 ResearchCfg，与这里的月度调仓无关：生产调仓频率由 `strategy.yaml` 单独配置（默认月度）。`run_manifest`/`code_fingerprint` 迁到 `core/manifest.py`，指纹范围从"mini_quant 包"改为 `alphapilot` 包。
 
 
 **`run_grid` / `run_study` 只能使用 IS 区间（spec v1.2）**：两者必须传入 `split`，内部把数据截断到 `split.is_end`，`StrategyConfig` 的区间超过 `is_end` 时抛 `SealedWindowError`。qtc `run_study` 中依赖 OOS 区间的产出（`oos_psr`；`cost_table`、`capacity` 若用到 OOS 段也一样，**待 M1 核实**）从 `run_study` 中移出。
 
-### 12.3 CLI 的信任边界（spec v1.2 §5.7、§8）
+### 12.3 CLI 的信任边界（spec v1.3 §5.7、§8）
 
 | 入口 | 默认行为 | 访问封存窗口 |
 |---|---|---|
-| `ap backtest run -c … [--factors builtin\|production]` | 只评估 builtin 或 production 因子，数据截断到当前 split 的 `is_end` | HOLDOUT 或 RESERVED 必须是 admin 身份加 `--allow-sealed-window`，否则拒绝；通过时写入 ledger（trial，`tool=cli_backtest`）和 audit_log |
-| `ap trade paper --replay A:B` | 只能回放已上线的 `strategy_version` | 不提供 |
+| `ap backtest run -c/--config … [--factors builtin\|production] [--from D] [--to D] [--out DIR] [--allow-sealed-window]` | 只评估 builtin 或 production 因子；`--from/--to` 默认取 strategy.yaml 的 `is_start/is_end`。请求区间（含 strategy.yaml 的 `oos_*` 段）与封存窗口（HOLDOUT/RESERVED）重叠而未加开关时**直接拒绝**，抛 `SealedWindowError`（HTTP 错误码 `sealed-window`，403；CLI 退出码 5）并提示需要 admin 和开关，不做静默截断 | admin 身份加 `--allow-sealed-window`；写入 ledger 一条 trial（`tool=cli_backtest`，`window` 取所触及窗口中最敏感的一个：RESERVED > HOLDOUT > IS，并记 `range_start/range_end`；区间与 HOLDOUT 有交集时同时填 `holdout_window_id`，即使 `window` 记为 RESERVED（spec v1.3.1），`idempotency_key=cli:{user_id}:{config_hash}:{from}:{to}`）和 audit_log |
+| `ap trade paper --replay A:B` / `pipeline.daily` 的 `replay_range` | 只能回放已上线的 `strategy_version`，区间**默认只允许落在 FORWARD**；与封存窗口重叠且未加开关时拒绝（`SealedWindowError`） | 同 `ap backtest run`：admin 加 `--allow-sealed-window`（`pipeline.daily` payload 中为 `allow_sealed_window: true`），写 ledger（trial，`tool=paper_replay`，`holdout_window_id` 填写规则同上，`idempotency_key=replay:{user_id}:{strategy_version}:{from}:{to}`）和 audit_log。CI 与演示只用合成快照或 FORWARD 区间 |
 | `run_grid` / `run_study` | 只用 IS（§12.2） | 不提供 |
 
-CLI 的身份来自 `AP_LOCAL_USER`（对应 users 表中的一个用户，初始化时用 `ap user create --role admin` 创建），审计标记 `channel=cli_local`。
+CLI 的身份来自 `AP_LOCAL_USER`（对应 users 表中的一个用户，初始化时用 `ap user create --role admin` 创建），审计标记 `channel=cli_local`。身份解析（spec v1.3.1）：使用内存存储时（M2 的 MCP stdio、M3），系统自动创建本地用户 `username=local`（id 为 `usr_`+ULID），未设置 `AP_LOCAL_USER` 时默认解析为它，角色为 admin（单人开发场景）；只有 Postgres 存储（M4 起）才必须设置 `AP_LOCAL_USER`。MCP stdio 不读 `AP_LOCAL_USER`：内存存储下 actor 为 local 用户，Postgres 存储下由 `AP_API_KEY` 映射到用户。同一 idempotency_key 再次执行时直接复用已有 trial，返回第一次的结果。
 
-**直接 import 内核库**属于信任边界之外，系统无法阻止，golden 测试就是这样运行的；但这样得到的结果在 ledger 中没有 trial，**不能注册，也不能 promote**。
+**直接 import 内核库**属于信任边界**之外**，系统无法阻止。golden 测试直接 import 内核，属于信任边界之外，不受 `SealedWindowError` 约束，结果不能注册（也不能 promote）：这样得到的结果在 ledger 中没有 trial（spec v1.3.1，更正 v1.3 清单 D2 的"之内"笔误）。
 
 ---
 
@@ -1044,7 +1050,7 @@ flowchart LR
 ```
 
 - **重入**：`completed_steps` 来自 `pipeline_runs.steps`，已成功的步骤直接用保存的产物（订单 JSON）跳过（api.md §4.3）。
-- **replay 与 forward**：replay 逐日调用 `run_daily(mode="replay")`，使用指定快照、独立的 replay 账户；forward 只跑当天、要求快照 `is_synthetic=False`。
+- **replay 与 forward**：replay 逐日调用 `run_daily(mode="replay")`，使用指定快照、独立的 replay 账户；`replay(sv, start, end)` 的区间由调用方（CLI / `pipeline.daily`）按 §12.3 校验，默认只允许 FORWARD，封存窗口需 admin + `--allow-sealed-window`（spec v1.3）；forward 只跑当天、要求快照 `is_synthetic=False`。
 - K7 的修复点在 `build_daily_pipeline`：`training_data` 的调仓日由快照日期范围推出，而不是 `FACTOR_START..FACTOR_END`。
 - `health.build_alerts` 的告警键（`pipeline.failed`、`exec.reconcile` 为 P1）原样作为 `alerts.fingerprint` 前缀。
 

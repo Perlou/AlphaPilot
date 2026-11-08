@@ -1,6 +1,6 @@
 # Agent 层详细设计：Research Graph 与 Monitor Graph
 
-> **状态**：草案（M0），等待评审 · **对应 spec 章节**：§2、§5.3、§5.4、§5.5、§6.1、§6.2、§8 · **最后更新**：2026-11-08（已对齐 spec v1.2）
+> **状态**：草案（M0），等待评审 · **对应 spec 章节**：§2、§5.3、§5.4、§5.5、§6.1、§6.2、§8 · **最后更新**：2026-11-08（已对齐 spec v1.3.1）
 > 以 `docs/superpowers/specs/2026-11-08-alphapilot-design.md` 为准，本文只做展开。本文对 spec 的增补（spec 没写、但实现时必须定下来的内容）都标了 **〔增补〕**。
 > 相关文档：`tools-and-mcp.md`（工具、护栏）、`llm-router.md`（模型调用、预算、缓存）。
 
@@ -34,11 +34,11 @@ src/alphapilot/agents/
 - 节点签名：`def node(state: ResearchState) -> dict`，返回值是**部分更新**。依赖由 `build_research_graph(deps)` 用闭包注入，这些对象不放进 state，也不会被 checkpoint。
 - 节点**只能**通过 `deps.gateway`（`InProcessGateway`）调用工具，**只能**通过 `deps.router` 调用 LLM。节点里不允许直接访问数据湖或 SDK。
 - **会重复执行**：LangGraph 恢复 interrupt 时会**从头重跑**被中断的节点；worker 崩溃后会从上一个 super-step 的 checkpoint 继续。因此：
-  - 每次有副作用的工具调用都带 `idempotency_key`（格式见各节点），工具层用唯一约束去重，重复调用时返回第一次的结果；
-  - 创建审批用 `approvals.ensure_pending(run_id, gate, round)`，同样幂等；
+  - 每次有副作用的工具调用都带 `idempotency_key`（格式统一按 spec v1.3 B3：evaluate 为 `run:{run_id}:eval:{canonical_hash}:{split_id}:{horizon}:{sample_every}`，backtest 为 `run:{run_id}:bt:{canonical_hash}:{window}`，holdout 为 `run:{run_id}:ho:{canonical_hash}`），工具层用唯一约束去重；同一个 key 再次执行时**直接复用已有记录**：不新建 trial，返回第一次的结果；
+  - 创建审批用 `ApprovalWriter.ensure_pending(run_id, gate, round)`（代码中注入为 `deps.approvals`），同样幂等。研究型 run 的 holdout 和 register 审批**只由图的 gate 节点创建**，worker 和 API 都不创建或 UPSERT 审批；唯一例外是 interactive run 的 register 审批，由 MCP 调用 `registry.propose` 时经 services 调用 `ensure_pending` 创建（见 §5.1）；
   - 预算数字（`budget_used`、`llm_cost_usd`）**每次都从数据库重新读**（ledger 和 `llm_calls`），节点不在 state 里做累加。
-- checkpointer：生产环境用 `PostgresSaver`（`lg` schema），测试用 `MemorySaver`；`thread_id = run_id`。调用时设 `durability="sync"`，保证每个 super-step 结束时 checkpoint 已经落盘。
-- 取消：每个节点开头检查 `deps.cancel_token.raise_if_cancelled(run_id)`，触发后抛 `RunCancelled`，由 worker 捕获并把 run 设为 `cancelled`。图里不画取消边。
+- checkpointer：生产环境用 `PostgresSaver`（`lg` schema），测试用 `MemorySaver`；研究型 run 的 `thread_id = run_id`（interactive run 没有 thread，`research_runs.thread_id` 为 NULL）。调用时设 `durability="sync"`，保证每个 super-step 结束时 checkpoint 已经落盘。
+- 取消：入口是 `services.runs.cancel()`（单事务，spec v1.3.1）。**不论 run 处于什么状态**，名下所有 pending 审批都置为 `expired`（`decided_by=system:cancel`、`reason=run_cancelled`），register 候选改为 `rejected`，不投递 resume（详见 §5.4）。run 正在执行时，services 只设 `cancel_requested`；每个节点开头检查 `deps.cancel_token.raise_if_cancelled(run_id)`，触发后抛 `RunCancelled`，由 worker 捕获，再经 `services.runs.cancel()` 收尾并把 run 设为 `cancelled`，不进入 awaiting_approval；run 已处于 cancel_requested 或 cancelled 时，`ensure_pending` 拒绝创建并抛 `RunCancelled`（spec v1.3.1）。图里不画取消边。
 
 ### 0.3 agent_events 约定
 
@@ -154,7 +154,7 @@ class ResearchCfg(BaseModel):
     max_variants_per_hypothesis: int = 2   # 〔增补〕初稿加 1 次修订
     max_plan_rounds: int = 2         # 〔增补〕
     max_repairs: int = 2             # spec：retry<2
-    approval_ttl_hours: int = 168    # 默认 7 天过期
+    approval_ttl_hours: int = 168    # 创建 run 时从 app_settings 的 approval.ttl_hours（唯一来源，默认 168）复制进 cfg 快照（manifest），之后以快照为准，不另设默认值来源
     critic: CriticThresholds = CriticThresholds()
     llm_overrides: dict[str, str] = {}     # role -> "provider:model"
     kind: Literal["research", "interactive"] = "research"
@@ -172,7 +172,7 @@ class Hypothesis(BaseModel):
     status: Literal["pending", "testing", "candidate", "failed"] = "pending"
     n_variants: int = 0
     trial_ids: list[int] = []
-    fail_reasons: list[str] = []              # 原因码，例如 "dsl_invalid"、"p_holm"、"coverage"、"corr_prod:<name>"
+    fail_reasons: list[str] = []              # 原因码，例如 "dsl_invalid"、"p_holm"、"coverage"、"corr_prod:<name>"（<name> 按 A2 脱敏，见 §3.1：非 production/基线/本 run 候选时写 library_factor）
 
 class DraftExpr(BaseModel):
     hid: int
@@ -190,7 +190,7 @@ class Candidate(BaseModel):                   # critic 每次全量重算
     trial_id: int; hid: int; expr: str; canonical_hash: str
     ic: float; icir: float; t: float; p: float; n_periods: int
     ic_h1: float; ic_h2: float; coverage: float; lookahead_ok: bool
-    max_corr: float; max_corr_with: str | None
+    max_corr: float; max_corr_with: str | None   # 来自 factor.evaluate，已按 A2 脱敏：production、基线或本 run 候选给标识，否则为 "library_factor"
     turnover: float | None; sector_share: float | None
     p_holm: float; q_bh: float; dsr: float
     ledger_n: int                             # 计算 p_holm 时用的全局 N
@@ -274,7 +274,7 @@ class ResearchState(TypedDict):
 |---|---|
 | 读 | `draft`、`cfg.horizon`、`cfg.sample_every`、`cfg.splits.split_id` |
 | 写 | `trial_ids: [trial_id]`（追加）、`budget_used`（从 ledger 重新读）、`hypotheses[cursor].trial_ids/n_variants/status="testing"` |
-| 调用 | `gateway.call_or_raise("factor.evaluate", {expr, hypothesis_ref: f"{run_id}:{hid}"}, idempotency_key=f"{run_id}:eval:{hid}:{variant}:{canonical_hash}")` |
+| 调用 | `gateway.call_or_raise("factor.evaluate", {expr, hypothesis_ref: f"{run_id}:{hid}"}, idempotency_key=f"run:{run_id}:eval:{canonical_hash}:{split_id}:{horizon}:{sample_every}")`。key 不含 hid/variant：同一表达式在同一窗口重复评估时直接复用第一次的 trial，不新建。这是有意设计：同一表达式在同一个 run 中只对应一个 trial，所以 hypothesis 与 trial 是多对一关系 |
 | 失败 | `BudgetExceeded`（run 级或项目日上限）：不写 trial，在 `errors` 里追加 `"budget:<code>"`，然后照常进 critic，由 critic 走 R0。数值类错误：工具已经写了 `status=error` 的 trial（这一次也计入 N），这里照常进 critic |
 | 事件 | `tool{counted_trial:true, trial_id}`；预算问题记 `guardrail{code:E_BUDGET_*}`；`node_end` |
 
@@ -300,7 +300,7 @@ class ResearchState(TypedDict):
 |---|---|
 | 读 | `approvals["holdout"]`；被选中的候选**从 approvals 表重新读取**，不从 resume payload 里取 |
 | 写 | `holdout_trial_ids`；`candidates[*]` **不做修改**（holdout 指标只放在 trials 表和 FactStore 里，不进 Candidate，免得以后被谁当作上下文用到） |
-| 调用 | 先用当前 ledger 重算一次 `stats.correct`：如果选中的候选因为全局 N 增长而变成 hard_fail，就跳过它，并记原因 `n_grew`。然后逐个调用 `holdout.evaluate(approval_id, canonical_hash)`，幂等键为 `f"{run_id}:ho:{hash}"` |
+| 调用 | 先用当前 ledger 重算一次 `stats.correct`：如果选中的候选因为全局 N 增长而变成 hard_fail，就跳过它，并记原因 `n_grew`。然后逐个调用 `holdout.evaluate(approval_id, canonical_hash)`，幂等键为 `f"run:{run_id}:ho:{canonical_hash}"`，重复请求直接复用已有记录 |
 | 失败 | 抛 `HoldoutReused`、`HoldoutReusedCorr` 或 `HoldoutLimit` 时跳过该候选，记 `guardrail{severity:block}` 并在 `errors` 里追加。所有候选都被跳过时照常进 backtest，backtest 会发现没有可做的 |
 | evidence | holdout trial 的 `evidence_level` 一律是 `PSEUDO_OOS`，再附一个污染标签（§7） |
 | 事件 | `tool` ×n；`guardrail`（如果有）；`node_end{n_done, skipped}` |
@@ -311,7 +311,7 @@ class ResearchState(TypedDict):
 |---|---|
 | 读 | `holdout_trial_ids`，以及它们对应的 IS trial |
 | 写 | `backtest_ids`、`budget_used` |
-| 调用 | 对每个完成了 holdout 的候选各调用两次：IS 回测 `backtest.run(trial_id, window="IS")`；HOLDOUT 回测 `backtest.run(trial_id, window="HOLDOUT", approval_id)`（只有 internal profile 能这样调用，见 tools-and-mcp.md §3.5） |
+| 调用 | 对每个完成了 holdout 的候选各调用两次：IS 回测 `backtest.run(trial_id, window="IS")`；HOLDOUT 回测 `backtest.run(trial_id, window="HOLDOUT", approval_id)`（只有 internal profile 能这样调用，见 tools-and-mcp.md §3.5）。HOLDOUT 回测的前置条件：同一个 `holdout_window_id` 下该 hash 已有一条 holdout.evaluate trial，否则工具拒绝，所以 holdout 节点跳过的候选不做回测；幂等键为 `f"run:{run_id}:bt:{canonical_hash}:{window}"`，重复请求直接复用已有记录 |
 | 失败 | **这里预算耗尽也不会阻断**：holdout 和 backtest 产生的 trial 不占用 `max_trials`，而是从 gate_holdout 批准时预留的额度里扣。holdout 节点开始时调用 `ledger.reserve(run_id, n=3 × len(selected), pool="post_gate")`，每个候选 3 个：1 个 holdout、1 个 IS 回测、1 个 HOLDOUT 回测。工具出错时，这一项在报告里记为“回测失败”，流程继续 |
 | 事件 | `tool` ×2n；`node_end` |
 
@@ -342,7 +342,7 @@ class ResearchState(TypedDict):
 |---|---|
 | 读 | `approvals["register"]` |
 | 写 | `status=completed`、`outcome=registered` |
-| 调用 | `registry.register(approval_id)`（内部工具）。工具会**自己**到数据库里核对审批状态是否为 approved，然后把 `factors` 从 candidate 改为 approved，并写 `factor_events` |
+| 调用 | `registry.register(approval_id)`（内部工具）。工具会**自己**到数据库里核对审批状态是否为 approved，然后把选中的 `factors` 从 candidate 改为 approved，并写 `factor_events`。未选中候选改为 `rejected` 不在这里做，只在 `services.approvals.decide()` 的事务中执行 |
 | 事件 | `tool`；`node_end` |
 
 ---
@@ -379,7 +379,7 @@ class ResearchState(TypedDict):
   - `data_describe` 的返回结果：字段、算子、股票池规模和 IS 期数，**没有日期**；
   - `research_trials` 的返回结果：IS 表达式、family、IC 符号、|t| 分档（<1、1–2、2–3、>3）和状态，**没有 holdout**；
   - `registry_list` 的返回结果：只有 production 因子和基线因子（Alpha158 子集）的名称与表达式，**不含**状态区分、来源 trial 或 holdout 指标（受控泄漏，spec §8.3）；
-  - replan 时附上一轮摘要：每个假设的 family 和失败原因码（`corr_prod:<name>` 指向 approved 因子时去掉 `<name>`，只写 `corr_prod`）。
+  - replan 时附上一轮摘要：每个假设的 family 和失败原因码（`corr_prod:<name>` 按 spec v1.3 A2 脱敏：对方是 production、基线因子或本 run 候选时保留标识，其他情况（approved 但未上线的因子）写成 `corr_prod:library_factor`）。`research_trials` 对 agent 不返回 `metrics`，所以 planner 拿不到 `max_corr` 和 `max_corr_with`（tools-and-mcp.md §3.1）。
 - **禁止提供的上下文**：
   - 任何日历日期、年份或区间边界（IS、embargo、HOLDOUT、FORWARD 都不行）；
   - 股票代码和名称、行业成分明细；
@@ -438,7 +438,7 @@ class PlanOutput(BaseModel):
   - **评语里不得出现任何数字**（表达式的代码片段除外）。
   - 每个候选最多列 3 条关注点。
   - 输出 json。
-- **白名单**：候选的表达式、假设陈述、hard_fail 和 warnings 原因码、各指标落在哪个**档位**（例如“相关性高”“覆盖率达标”），不给原始数值。
+- **白名单**：候选的表达式、假设陈述、hard_fail 和 warnings 原因码、各指标落在哪个**档位**（例如“相关性高”“覆盖率达标”），不给原始数值。`max_corr_with` 和 `corr_prod:<name>` 使用脱敏后的值（spec v1.3 A2）：对方是 production、基线因子或本 run 候选时给标识，否则一律写 `library_factor`。
 - **禁止**：日期、代码、holdout，以及原始数值。
 - **schema**：`CriticComments{comments: list[{key: str, comment: str(≤200), concerns: list[str](≤3)}]}`。后置校验：只要含有 `\d` 就把评语清空，并记 `guardrail{code:"F_DIGIT_IN_COMMENT", severity:warn}`。
 - **示例**：`{"comments":[{"key":"a1b2c3d4e5f6","comment":"前后半段方向不一致，稳定性存疑；与生产低波动因子思路相近","concerns":["时变性","新颖度"]}]}`
@@ -485,7 +485,7 @@ class ReportDraft(BaseModel):
 |---|---|---|
 | `lookahead` | `lookahead_ok == False` | factor.evaluate |
 | `coverage` | `coverage < 0.6`（覆盖率 = 可交易股票池中因子值非 NaN 的比例，取各期均值） | factor.evaluate |
-| `corr_prod:<name>` | 与任一 production 或 approved 因子的 IS 截面 Spearman 相关的各期均值，绝对值大于 0.7 | factor.evaluate 的 `max_corr` |
+| `corr_prod:<name>` | 与任一 production 或 approved 因子的 IS 截面 Spearman 相关的各期均值，绝对值大于 0.7。`<name>` 按 A2 脱敏：approved 但未上线的因子写 `library_factor` | factor.evaluate 的 `max_corr` |
 | `corr_cand:<key>` | 在本 run 的可审候选里，按 \|t\| 从高到低贪心选取；如果和排在前面的某个候选 \|corr\| > 0.7，就判这一条 | factor.correlate |
 | `significance` | `p_holm ≥ 0.05` **并且** `q_bh ≥ 0.10`（两项都不通过才算 hard_fail） | stats.correct |
 | `status` | trial 的 `status != ok`（求值出错或 NaN），这类 trial 根本不会成为候选 | ledger |
@@ -545,10 +545,10 @@ class ReportDraft(BaseModel):
 ```python
 def gate_holdout(state: ResearchState) -> dict:
     cards = build_cards(state)                                    # 确定性，可以重算
-    approval_id = deps.approvals.ensure_pending(                  # 幂等：(run_id, gate, round) 唯一
-        run_id=state["run_id"], kind="holdout", gate="holdout", round=0,
-        payload={"cards": cards, "holdout_limit": state["cfg"].holdout_limit},
-        expires_at=deps.clock.now() + timedelta(hours=state["cfg"].approval_ttl_hours))
+    approval_id = deps.approvals.ensure_pending(                  # 幂等：(run_id, gate, round) 唯一；已存在时直接返回原记录
+        state["run_id"], "holdout", 0,                            # 签名 ensure_pending(run_id, gate, round, *, payload)；kind 由 gate 推出
+        payload={"cards": cards, "holdout_limit": state["cfg"].holdout_limit})
+        # expires_at 由 ApprovalWriter 计算：requested_at + run cfg 快照中的 approval_ttl_hours（来源 app_settings，见 §5.4）
     resume = interrupt(InterruptPayload(gate="holdout", approval_id=approval_id, ...).model_dump())
     decision = deps.approvals.get(approval_id)                    # 以数据库为准，resume 里的内容只作参考
     _check_consistency(resume, decision)                          # 两边不一致时记 guardrail 事件，仍以 DB 为准
@@ -556,8 +556,10 @@ def gate_holdout(state: ResearchState) -> dict:
 ```
 
 - worker 捕获到 `GraphInterrupt` 之后，把 run 设为 `awaiting_approval`，发 `interrupt{kind:"enter"}` 事件，然后结束 job。
-- `gate_register` 不直接调用 `ensure_pending`，而是调用工具 `registry.propose(items=[{trial_id, name_suggestion, rationale}], report_id, idempotency_key=f"{run_id}:register")`。这一步会把 factors 设为 `candidate`，并创建**一条**覆盖全部条目的 `approvals(kind=register)`。它和 MCP 客户端走的是同一条路径。
-- `POST /approvals/{id}/decision`（需要 approver 角色，`reason` 必填）写入 approvals 和 audit_log，再投递 `jobs(research.resume, unique_key=f"resume:{approval_id}")`。worker 执行 `graph.invoke(Command(resume=payload), config={"configurable": {"thread_id": run_id}})`。
+- `gate_register` 调用工具 `registry.propose(items=[{trial_id, name_suggestion, rationale}], report_id)`。这一步会把 factors 设为 `candidate`，并在工具内部通过 `ApprovalWriter.ensure_pending(run_id, gate="register", round)` 幂等地创建**一条**覆盖全部条目的 `approvals(kind=register)`；审批唯一性由 `(run_id, gate, round)` 保证（唯一索引 `approvals_gate_once`）。因为调用方是 gate 节点，研究型 run 的审批仍然只由 gate 节点创建（spec v1.3 C1）。MCP 客户端走同一条 services 路径。propose 重跑（spec v1.3.1）：`interrupt` 恢复时 gate_register 会从头重跑，此时 propose 命中同一 `(run_id, gate, round)` 的已有审批就直接返回它，不再改动 factors，否则 `decide()` 已改为 `rejected` 的候选会被重新提名。
+- `POST /approvals/{id}/decision`（需要 approver 角色，`reason` 必填）只对**已存在**的 pending 审批写入决定和 audit_log（API 和 worker 都不创建或 UPSERT 审批），再投递 `jobs(research.resume, unique_key=f"research.resume:{approval_id}")`。worker 校验 state 中存在该 gate 的 interrupt_id 后执行 `graph.astream(Command(resume={interrupt_id: payload}), config={"configurable": {"thread_id": run_id}})`（worker 流程以 api.md §4.3 为准）。
+- **interactive run（`kind="interactive"`，MCP 来源）没有 thread**（`research_runs.thread_id` 为 NULL）：它的 register 审批在 MCP 调用 `registry.propose` 时由 services 调用 `ensure_pending` 创建，这是“只由 gate 节点创建”规则的唯一例外；审批在 decide 和 expire 时都由 services 直接完成状态迁移，**不投递** resume。interactive run 每 propose 一次，round 加 1，所以唯一索引 `approvals_gate_once (run_id, gate, round)` 不会冲突；研究型 run 的每个 gate 只有一次，round 固定为 0。
+- 命名分层（spec v1.3 C5）：API 字段 `selected_candidate_keys`（候选 key 列表）↔ 数据库 `approval_items.selected`（boolean，每个条目一行）↔ ResumePayload 的 `selected`（从 DB 读回的 key 列表）。三者是不同层的表示，都保留。
 - **工具和图永远不会把审批设为 approved**。gate 节点只读审批结果。
 
 ### 5.2 interrupt payload（展示给审批人的候选卡片）
@@ -594,11 +596,13 @@ class InterruptPayload(BaseModel):
 
 ```python
 class ResumePayload(BaseModel):
+    run_id: str
     approval_id: str
+    gate: Literal["holdout", "register"]
     decision: Literal["approve", "reject", "expire"]
     selected: list[str] = []          # 候选 key（canonical_hash 前 12 位），取自 DecisionIn.selected_candidate_keys；holdout gate 批准时必须非空
-    names: dict[str, str] | None = None  # 只在 register gate 用：key -> 因子名，需满足 ^[a-z][a-z0-9_]{2,40}$；默认取 registry.propose 的建议名，审批人可以修改
-    decided_by: str                   # users 表中的用户（CLI 本地模式为 AP_LOCAL_USER 对应的用户，审计标记 channel=cli_local），过期时为 "system:expiry"
+    names: dict[str, str] | None = None  # 只在 register gate 用：key -> 因子名，需满足 ^[a-z][a-z0-9_]{2,40}$（只约束 DSL 因子，不要求 dsl_ 前缀）；默认取 registry.propose 的建议名，审批人可以修改
+    decided_by: str                   # 与 approvals.decided_by 一致，存 user_id（usr_…；CLI 本地模式为 AP_LOCAL_USER 对应的用户，内存存储下未设置时默认为自动创建的 local 用户，审计标记 channel=cli_local），过期时为 "system:expiry"；取消不投递 resume，所以不会出现 "system:cancel"。API 输出时用户展开为 {id, display_name}，系统标识保持字符串（spec v1.3.1）
     reason: str                       # 必填
 ```
 
@@ -610,11 +614,12 @@ API 层的校验：`selected_candidate_keys` 必须是该审批 payload 中 `app
 
 | 情况 | 处理 |
 |---|---|
-| 超时 | 默认 7 天过期。scheduler 每 10 分钟扫描一次 `approvals(status=pending, expires_at < now)`，把状态设为 `expired`（`decided_by=system:expiry`），然后投递 resume，payload 中 `decision="expire"`。图走拒绝分支（`holdout_declined` 或 `register_declined`），run 最终为 `completed`，不算失败 |
+| 超时 | TTL 取 run 的 cfg 快照中的 `approval_ttl_hours`（唯一来源是 `app_settings` 的 `approval.ttl_hours`，默认 168）。scheduler 每 10 分钟扫描一次 `approvals(status=pending, expires_at < now)`，对每条调用 `services.approvals.expire(approval_id)`，依次：① 设置 `ap.approval_id`；② `status=expired`、`decided_by=system:expiry`、`reason="审批超过 {ttl_hours} 小时未处理，系统自动过期"`；③ register 审批把其中所有 candidate 因子改为 `rejected`（`factor_events(register_expired)`）；④ 写审计日志；⑤ 研究型 run 投递 `jobs(research.resume, unique_key=f"research.resume:{approval_id}")`，payload 完全符合 ResumePayload：`{run_id, approval_id, gate, decision:"expire", reason, decided_by:"system:expiry"}`。gate 节点收到 `decision="expire"` 后走拒绝分支（holdout gate → report，`outcome=holdout_declined`；register gate → END，`outcome=register_declined`，因子已在 ③ 中改为 rejected），run 正常结束为 `completed`，不算失败。interactive run 只做 ①～④，不投递 resume |
 | holdout gate 被拒绝、过期或 `selected=[]` | 进入 report；设 `outcome=holdout_declined`；报告中所有候选都只给出 IS 证据，并写明“未进行 holdout（审批人拒绝或审批过期），原因：<reason>” |
-| register gate 被拒绝或过期 | 到 END；设 `outcome=register_declined`；这些因子进入终态 `rejected`，并写 `factor_events(register_rejected)`；live hash 唯一索引排除 `rejected` 和 `retired`，以后可以重新 propose |
-| run 在等待审批时被取消 | 审批设为 `expired`，reason 记为 `run_cancelled`；**不投递** resume；run 设为 `cancelled` |
-| 重复 resume | `jobs.unique_key` 去重；即使重复执行，gate 节点也会再次读取 DB，得到相同的结果 |
+| register gate 被拒绝或过期 | 到 END；设 `outcome=register_declined`；这些因子进入终态 `rejected`，并写 `factor_events(register_rejected)`（在 `services.approvals.decide()` 的事务中完成，图节点不执行；过期时为 `register_expired`，由 `services.approvals.expire` 写入）；live hash 唯一索引排除 `rejected` 和 `retired`，以后可以重新 propose |
+| register gate 部分批准 | 选中的条目（`approval_items.selected=true`）由 register 节点改为 approved；**没有被选中的候选一律改为 `rejected`**（`factor_events(register_rejected)`），释放 live hash。这个迁移只在 `services.approvals.decide()` 的事务中执行，register 节点、gate 节点和 resume 之后的分支都不重复执行 |
+| run 被取消（任何状态，`services.runs.cancel()` 单事务） | 名下所有 pending 审批设为 `expired`，`decision={"decision":"expire"}`，`decided_by=system:cancel`、`reason=run_cancelled`；register 审批中的候选改为 `rejected`（事件沿用 `factor_events(register_expired)`，靠 actor `system:cancel` 与过期区分）；审计 action 沿用 `approval.expire`；**不投递** resume；run 设为 `cancelled`（正在执行的 run 先设 `cancel_requested`，由 worker 在节点边界设为 cancelled，见 §0.2） |
+| 重复 resume | `jobs.unique_key = research.resume:{approval_id}` 去重；即使重复执行，gate 节点也会再次读取 DB，得到相同的结果 |
 
 ---
 
@@ -846,7 +851,7 @@ class ProposalSet(BaseModel):
   - **去重**：按 `(action, params)` 计算指纹，已经有同指纹的 pending 审批就跳过；
   - kill-switch 已经触发时，丢弃 `pause_strategy`；
   - 校验不通过的提议直接丢弃，并记 `guardrail{code:"E_OPS_INVALID", severity:warn}`。
-- 通过校验的提议，经内部工具 `ops.propose` 写入 `approvals(kind=ops_action, subject=action, payload=...)`。审批通过后，由 `worker/handlers/ops.py` 用确定性代码执行，执行结果写入审计日志。
+- 通过校验的提议，经内部工具 `ops.propose` 写入 `approvals(kind=ops_action, subject=action, payload=...)`；ops_action 不属于 run 类审批，`expires_at` 在创建时读取 `app_settings` 中 `approval.ttl_hours` 的当前值计算（spec v1.3.1）。审批通过后，由 `worker/handlers/ops.py` 用确定性代码执行，执行结果写入审计日志。
 - Agent 白名单就是上面 6 种：`pause_strategy | retire_factor | rerun_data_update | rerun_pipeline | reduce_gross | no_action`。
 - **没有** `resume_strategy` 和 `unpause` 这类动作：解除暂停只能由 admin 审批，并且要求对账通过（spec §5.4）。`release_kill_switch` 只能由 admin 发起，作为单独的审批，不在白名单内。
 

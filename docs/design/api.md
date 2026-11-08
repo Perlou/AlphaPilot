@@ -1,6 +1,6 @@
 # AlphaPilot 服务层详细设计：API · Worker · Scheduler · CLI
 
-> **状态**：草案（待评审）· **对应 spec 章节**：§2、§5.6、§5.7、§6、§7、§8（主文档 `docs/superpowers/specs/2026-11-08-alphapilot-design.md`）· **最后更新**：2026-11-08（已对齐 spec v1.2）
+> **状态**：草案（待评审）· **对应 spec 章节**：§2、§5.6、§5.7、§6、§7、§8（主文档 `docs/superpowers/specs/2026-11-08-alphapilot-design.md`）· **最后更新**：2026-11-08（已对齐 spec v1.3.1）
 >
 > 本文是 spec §5.7 的展开。冲突时以 spec 为准。标记 **⊕** 的端点、字段或表是本文**新增的扩展**，spec 里没有列出，需要回填到 spec 和 `data-model.md`。
 
@@ -105,6 +105,8 @@ Content-Type: application/problem+json
 | `faithfulness-failed` | 409 | register 审批关联的报告没有通过 faithfulness 检查（spec §8.4，属于防御性检查） |
 | `synthetic-data-forbidden` | 409 | 基于合成数据快照的因子不能 promote（spec §8.6） |
 | `reconciliation-not-ok` | 409 | 对账没有通过时不能解除 kill-switch |
+| `sealed-window` | 403 | 请求区间与封存窗口（HOLDOUT 或 RESERVED，包括 strategy.yaml 的 oos_* 段）重叠，但调用者不是 admin 或没有带 `allow_sealed_window`；对应服务层的 `SealedWindowError`，直接拒绝，不做静默截断；CLI 对应退出码 5（spec v1.3.1） |
+| `holdout-not-evaluated` | 409 | HOLDOUT 回测的前置条件不满足：同一 `holdout_window_id` 下该 canonical_hash 还没有 `holdout.evaluate` trial；对应工具层错误码 `E_HOLDOUT_NOT_EVALUATED`（定义见 `tools-and-mcp.md` §4.3），API 层统一映射为 409（spec v1.3.1） |
 | `budget-exhausted` | 409 | 项目每日 LLM 美元上限或每日 trial 上限已用完 |
 | `job-conflict` | 409 | unique_key 已存在且该 job 不是 `dead` 状态 |
 | `idempotency-in-progress` | 409 | 相同 Idempotency-Key 的请求还在处理中 |
@@ -190,7 +192,7 @@ class RunCreate(BaseModel):
 - `ModelRef` 必须出现在 `configs/llm.yaml` 的白名单中；`deepseek-chat`、`deepseek-reasoner` 返回 422（spec §5.5）。
 - 如果当日 LLM 花费已达到每日上限（默认 5 美元），返回 409 `budget-exhausted`。
 - 响应：202，`Location: /api/v1/runs/{id}`，body 为 `RunOut`（status=`queued`）。
-- 副作用（单个事务）：`research_runs` 插入一行（status 为 queued，thread_id 等于 run_id，cfg 是合并默认值后的完整配置，created_by）；`jobs` 插入 `research.start`，`unique_key=research.start:{run_id}`；写 `audit_log(run.create)`；发 `NOTIFY jobs_new`。
+- 副作用（单个事务）：`research_runs` 插入一行（status 为 queued，thread_id 等于 run_id，cfg 是合并默认值后的完整配置，其中包含从 `app_settings` 复制的 `approval.ttl_hours` 快照，created_by）；`jobs` 插入 `research.start`，`unique_key=research.start:{run_id}`；写 `audit_log(run.create)`；发 `NOTIFY jobs_new`。
 
 **`GET /runs`**：查询参数 `status`、`kind`（`research` 或 `interactive`）、`outcome`、`created_by`、`q`（对 goal 做模糊匹配），加 cursor 分页。返回 `Page[RunSummary]`。
 
@@ -205,8 +207,8 @@ class RunCreate(BaseModel):
   "thread_id": "run_01JC9Z...",
   "snapshot": {"id": "snap_01...", "content_hash": "b3:9f2c...", "is_synthetic": false,
                "date_range": ["2018-01-02", "2025-02-28"], "known_biases": ["survivorship:current_constituents"]},
-  "splits": {"split_id": "qtc09", "is": ["2018-01-02","2022-12-30"], "embargo_days": 20, "holdout": ["2023-02-01","2025-02-14"],
-             "holdout_window_id": "ho:2023-02-01:2025-02-14"},
+  "splits": {"split_id": "qtc09", "is": ["2019-07-01","2022-12-31"], "embargo_days": 0, "holdout": ["2023-01-01","2025-02-14"],
+             "data_end": "2025-02-28", "holdout_window_id": "ho:2023-01-01:2025-02-14"},
   "horizon": 5, "sample_every": 5,
   "models": {"planner": "deepseek:deepseek-v4-pro", "coder": "deepseek:deepseek-flash", "...": "..."},
   "max_knowledge_cutoff": "2026-10-17",
@@ -218,11 +220,11 @@ class RunCreate(BaseModel):
 }
 ```
 
-- `kind` 只有 `research`（Research Graph）和 `interactive`（外部 MCP 会话）两个取值。
+- `kind` 只有 `research`（Research Graph）和 `interactive`（外部 MCP 会话）两个取值。`thread_id` 可以为 null：`kind=research` 时等于 run_id，`kind=interactive` 时为 null（没有 LangGraph thread，spec v1.3.1）。
 - `outcome` 在 run 结束时写入，取值 `registered | holdout_declined | holdout_failed | register_declined | negative_budget | negative_exhausted | llm_unavailable`；未结束时为 null。
-- `split_id` 引用切分版本，每个版本有自己独立的 holdout 窗口；`holdout_window_id` 由该版本的 holdout 起止日派生，两者一一对应。
+- `split_id` 引用切分版本，每个版本有自己独立的 holdout 窗口；`holdout_window_id` 由该版本的 holdout 起止日派生，两者一一对应。`data_end` 是建立该 split 版本时数据的最后一天（qtc09 取 `auto`，即导入数据的最后一天，预期 2025-02-28），RESERVED = (holdout_end, data_end]（spec v1.3.1）。
 
-**`GET /runs/{id}/trials`**：参数 `window`（`IS` 或 `HOLDOUT`）、`candidate_only`，加 cursor 分页。
+**`GET /runs/{id}/trials`**：参数 `window`（`IS`、`HOLDOUT` 或 `RESERVED`；FORWARD 不写入 trials 表）、`candidate_only`，加 cursor 分页。
 
 ```json
 {"items": [{
@@ -236,7 +238,9 @@ class RunCreate(BaseModel):
 }], "next_cursor": null}
 ```
 
-> trial 的查重和复用键是 `(canonical_hash, snapshot_id, split_id, horizon, sample_every)`。HOLDOUT 行的 `evidence_level` 一律为 `PSEUDO_OOS`，并附 `contamination: "full"|"partial"|"none"|"unknown"`。
+> trial 的查重和复用键是 `(canonical_hash, snapshot_id, split_id, horizon, sample_every)`。每行还带 `range_start`、`range_end`；`run_id` 只在 `tool ∈ {cli_backtest, paper_replay}` 时可以为 null（spec §5.6）。RESERVED = (holdout_end, split.data_end]。
+>
+> **相关性脱敏（spec v1.3）**：`metrics.max_corr` 只返回数值，trials 响应不返回 `max_corr_with` 的具体因子名。HOLDOUT 行的 `evidence_level` 一律为 `PSEUDO_OOS`，并附 `contamination: "full"|"partial"|"none"|"unknown"`。
 >
 > **HOLDOUT 可见性**：`window=HOLDOUT` 的 trial 只返回给 JWT 会话（人类用户），或带有 `holdout:read` scope 的 API Key。其他 API Key 请求时，HOLDOUT 的行会被过滤，响应头带 `X-Redacted: holdout`。这样外部 Agent 即使绕开 MCP 直接调 HTTP，也拿不到 holdout 结果（spec §5.3 护栏 5、§8.3）。
 
@@ -244,14 +248,23 @@ class RunCreate(BaseModel):
 - 渲染后的 Markdown 中，每个数字都以链接形式 `[0.52](ap://trial/42?field=icir)` 输出，前端据此实现“点击数字跳转到来源 trial”。
 - 报告还不存在时返回 404。
 
-**`POST /runs/{id}/cancel`**：返回 202 `RunOut`。
+**`POST /runs/{id}/cancel`**：返回 202 `RunOut`。入口是 `services.runs.cancel()`，单个事务完成（spec v1.3.1）。
 
 | 当前状态 | 处理 |
 |---|---|
 | queued | 立即设为 cancelled；对应 job 设为 `cancelled` |
-| running | 设置 `cancel_requested=true` ⊕；worker 在下一个节点边界检查到后设为 cancelled，并写 `agent_events(error)`（`exc_type=RunCancelled`，`handled=true`） |
-| awaiting_approval | 设为 cancelled；该 run 下所有 pending 审批设为 `expired`（reason 记为 `run_cancelled`），**不投递** resume |
+| running（research） | 设置 `cancel_requested=true` ⊕；worker 在下一个节点边界检查到后设为 cancelled，并写 `agent_events(error)`（`exc_type=RunCancelled`，`handled=true`） |
+| running（interactive） | 没有 worker 和 thread，立即设为 cancelled |
+| awaiting_approval | 设为 cancelled |
 | completed、failed、cancelled | 409 `invalid-state` |
+
+**不论当前状态**（上表前四行），同一事务内还要处理该 run 名下的**全部** pending 审批（gate 节点可能在 run 仍是 running 时已经调用 `ensure_pending`）：
+- 审批设为 `expired`，`decided_by=system:cancel`、`reason=run_cancelled`；`ApprovalOut.decision.decision` 为 `"expire"`，与超时过期只靠 `decided_by` 区分；
+- register 审批中仍为 candidate 的因子改为 `rejected`，事件沿用 `factor_events(register_expired)`（actor 为 `system:cancel`）；
+- 每条审批写 `audit_log(approval.expire)`（actor 为 `system:cancel`）；
+- **不投递** resume（spec v1.3.1）。
+
+worker 落实 `cancel_requested` 时（节点边界，或图走到 interrupt 时发现已请求取消）同样经 `services.runs.cancel()` 收尾，把请求取消之后 gate 节点才创建的 pending 审批按上述规则处理，run 设为 cancelled，不进入 awaiting_approval。
 
 副作用：写 `audit_log(run.cancel)`。
 
@@ -282,7 +295,8 @@ class RunCreate(BaseModel):
       "p_holm": 0.018, "q_bh": 0.011, "dsr": 0.97, "n_trials_global": 1287,
       "max_corr": {"value": 0.41, "with": "factor:mom_12_1"},
       "lookahead_ok": true, "evidence_level": "IS",
-      "hard_fail": [], "warnings": ["single_industry"], "critic_comment": "..."
+      "hard_fail": [], "warnings": ["single_industry"], "critic_comment": "...",
+      "selected": null
     }]
   },
   "decision": null,
@@ -291,7 +305,8 @@ class RunCreate(BaseModel):
 ```
 
 - `contamination.label` 取值 `full | partial | none | unknown`（unknown 按 full 展示）；HOLDOUT 一律记为 `PSEUDO_OOS`（spec §8）。
-- `max_corr` 的比较范围是 production 因子、approved 因子和本 run 的其他候选（与 critic 的 hard_fail 规则一致）。
+- `max_corr` 的比较范围是 production 因子、approved 因子和本 run 的其他候选（与 critic 的 hard_fail 规则一致）。`max_corr.with` 只在对方是 production 因子、基线因子或本 run 的候选时给出具体标识；对方是 approved 但未上线的因子时，对 Agent 和 MCP 一律写成 `"library_factor"`（spec v1.3）；JWT 人类会话返回真实名字，因为审批人需要据此判断，而且本来就能查看因子库（spec v1.3.1）。
+- **决策结果（spec v1.3.1）**：`candidates[].selected: bool | null`，pending 时为 null，决策后取自 `approval_items.selected`（未选中的候选为 false；过期和 run 取消不写这一列，仍为 null，终态以 `decision.decision` 为准）；`decision: {decision, reason, decided_by, decided_at} | null`，pending 时为 null；`decision.decision ∈ {"approve", "reject", "expire"}`，超时过期和 run 被取消都是 `"expire"`。`decided_by` 分层（spec v1.3.1）：数据库中存 `usr_…` 或 `system:expiry|system:cancel`；API 输出时，用户为对象 `{id, display_name}`，系统为字符串 `"system:expiry"`（过期）或 `"system:cancel"`（run 被取消）。前端用这两个字段展示部分批准的结果。
 - `viewer` 由服务端根据当前用户计算，前端直接用它决定按钮状态，不在前端重复实现这些规则。
 - `block_reasons` 的可能取值：`role_insufficient`、`self_approval_forbidden`、`all_candidates_hard_fail`、`synthetic_snapshot`、`faithfulness_failed`、`reconciliation_not_ok`、`not_pending`。
 - register 审批的 payload 额外包含 `report_ref`（run_id）、`holdout_trial_ids`、`faithfulness`；每个候选带 `suggested_name`（来自 `registry.propose` 的建议名）。promote 和 retire 的 payload 包含 `factor_id`、`strategy_diff`。ops_action 的 payload 包含 `action`、`params` 和 `evidence_ids`；Agent 发起时 `action` 只能是白名单 `pause_strategy | retire_factor | rerun_data_update | rerun_pipeline | reduce_gross | no_action`，`release_kill_switch` 只能由 admin 通过 `POST /ops/kill-switch/release-request` 发起。
@@ -316,7 +331,9 @@ class DecisionIn(BaseModel):
 ```
 
 - 存储状态：`approvals.status ∈ {pending, approved, rejected, expired}`；`decision=approve` 写 `approved`，`reject` 写 `rejected`。
-- 投递给图的 ResumePayload：`decision ∈ {"approve", "reject", "expire"}`，其中 `expire` 只由 scheduler 的过期扫描产生。
+- 投递给图的 ResumePayload：`decision ∈ {"approve", "reject", "expire"}`，其中 `expire` 只由 scheduler 的过期扫描（`services.approvals.expire`）产生。
+- 命名分层：API 字段 `selected_candidate_keys`（候选 key 列表）在数据库中落为 `approval_items.selected`（boolean，每个候选一行）：key 出现在列表里的候选 `selected=true`，其余为 `false`。两层表示都保留。
+- register 部分批准：没有被选中的候选一律改为 `rejected`（写 `factor_events(register_rejected)`），释放 live hash。这个动作只在 `services.approvals.decide()` 的事务中执行，图节点不重复执行（spec v1.3.1）。
 - 非 register 审批传入 `names` 时返回 422 `validation-error`。
 
 **处理流程**（`services.approvals.decide`，单个事务）：
@@ -345,7 +362,7 @@ sequenceDiagram
   API->>DB: NOTIFY notifications {approval.decided}
   API-->>UI: 200 ApprovalOut + ETag "2"
   DB-->>W: NOTIFY jobs_new
-  W->>W: research.resume → Command(resume=decision)
+  W->>W: research.resume → Command(resume={interrupt_id: ResumePayload})
 ```
 
 1. **并发**：使用乐观锁。缺少 `If-Match` 时返回 428；版本不一致时返回 412，并附带 `current_version` 和 `current_status`。行锁加上 `WHERE version=$2` 保证只有一个决策成功。前端收到 412 后刷新卡片，提示“该审批已被他人更新”。
@@ -358,15 +375,22 @@ sequenceDiagram
 
 | kind | approve | reject |
 |---|---|---|
-| holdout（gate） | 投递 `research.resume`，`unique_key=research.resume:{approval_id}`，payload 包含 `selected_candidate_keys` | 同样投递 resume，`decision=reject`；图会跳过 holdout，直接进入 report，`outcome=holdout_declined` |
-| register（gate） | 投递 `research.resume`（带 `names`）；由图中的 register 节点写 `factors(approved)` | 投递 resume，`decision=reject`；因子进入终态 `rejected`，写 `factor_events(register_rejected)`；图结束，`outcome=register_declined`，run 为 completed |
-| register（来自 MCP `registry.propose`，没有 thread） | 在同一事务中调用 `registry.register` → `factors.approved`（名称取 `names` 或建议名），写 `factor_events` | 因子进入终态 `rejected`，写 `factor_events(register_rejected)`；rejected 不占用 live hash 唯一索引（索引排除 rejected 和 retired），以后可以重新 propose |
+| holdout（gate） | 投递 `research.resume`，`unique_key=research.resume:{approval_id}`，payload 的 `selected` 取自 `selected_candidate_keys` | 同样投递 resume，`decision=reject`；图会跳过 holdout，直接进入 report，`outcome=holdout_declined` |
+| register（gate） | 投递 `research.resume`（带 `names`）；由图中的 register 节点写 `factors(approved)`；未选中的候选在 decide() 事务中改为 `rejected`（`register_rejected`），图节点不重复执行 | 投递 resume，`decision=reject`；因子进入终态 `rejected`，写 `factor_events(register_rejected)`；图结束，`outcome=register_declined`，run 为 completed |
+| register（来自 MCP `registry.propose`，interactive run，没有 thread；审批由 services 在 propose 时调用 `ensure_pending` 创建，是“只由 gate 节点创建”的唯一例外；每次 propose round 加 1） | 由 services 直接完成状态迁移，不投递 resume：在同一事务中调用 `registry.register` → `factors.approved`（名称取 `names` 或建议名），写 `factor_events`；未选中的候选改为 `rejected`（`register_rejected`） | 因子进入终态 `rejected`，写 `factor_events(register_rejected)`；rejected 不占用 live hash 唯一索引（索引排除 rejected 和 retired），以后可以重新 propose |
 | promote | 检查快照不是合成数据（否则 409），生成新的 `strategy_versions`（包含该因子，`approval_id` 指向本条审批），`factors.status=production`，写 `factor_events` | 因子保持 approved |
 | retire | 生成不含该因子的新 `strategy_versions`，`factors.status=retired` | 无 |
 | ops_action（Agent 白名单） | `pause_strategy`（设置 strategy_version.paused）、`reduce_gross`（写入下一次 pipeline 的覆盖参数）、`retire_factor`（改为创建一条 retire 审批）、`rerun_data_update`（投递强制模式的 `data.update`）、`rerun_pipeline`（投递强制模式的 `pipeline.daily`）、`no_action`（只记录） | 无 |
 | ops_action（`release_kill_switch`，admin 发起） | 最近一次对账必须是 ok，否则 409 `reconciliation-not-ok`；解除 kill-switch | 无 |
 
-**过期**：scheduler 每 10 分钟扫描一次，把 `expires_at < now()` 的 pending 审批设为 `expired`（默认 TTL 7 天，可配置；`decided_by=system:expiry`），同时写审计记录。如果是 gate 类审批，投递 `research.resume`（`decision=expire`），图走拒绝分支：holdout gate 得到 `outcome=holdout_declined`，register gate 得到 `outcome=register_declined`，run 最终为 `completed`（过期不会让 run 失败）。非 gate 类审批过期后只改状态，不产生其他副作用。
+**过期**：scheduler 每 10 分钟扫描一次，对每条 `expires_at < now()` 的 pending 审批调用 `services.approvals.expire(approval_id)`。TTL 只有一个来源：`app_settings` 中的 `approval.ttl_hours`（默认 168）。run 类审批（holdout、register）以创建 run 时复制进 cfg 的快照为准；非 run 类审批（promote、retire、ops_action）在创建审批时读取当前值，写入 `expires_at`（spec v1.3.1）。`expire` 依次执行：
+1. 设置 `ap.approval_id`；
+2. `status=expired`、`decided_by=system:expiry`、`reason="审批超过 {ttl_hours} 小时未处理，系统自动过期"`（reason 由系统写入）；
+3. register 审批：其中所有 candidate 因子改为 `rejected`（`factor_events(register_expired)`）；
+4. 写审计日志 `audit_log(approval.expire)`（actor 为 `system:expiry`）；
+5. 研究型 run 投递 `research.resume`，payload 完全符合 ResumePayload：`{run_id, approval_id, gate, decision:"expire", reason, decided_by:"system:expiry"}`，`unique_key=research.resume:{approval_id}`。图走拒绝分支：holdout gate 得到 `outcome=holdout_declined`，register gate 得到 `outcome=register_declined`，run 最终为 `completed`（过期不会让 run 失败）。
+
+interactive run（MCP 来源）没有 thread，过期时由 services 直接完成状态迁移，不投递 resume。非 gate 类审批过期后只改状态并写审计，不产生其他副作用。
 
 ### 2.4 Factors
 
@@ -374,7 +398,7 @@ sequenceDiagram
 |---|---|---|---|
 | `GET /factors?status=&name=&q=` | 全部 | `Page[FactorSummary {id, name, expr, status, origin_trial_id, evidence_level, is_synthetic, updated_at}]` | — |
 | `GET /factors/{id}` | 全部 | `FactorOut`：在 Summary 基础上增加 `lineage {trial, run{id, goal}, hypothesis{statement, rationale}}`、`events[]`（factor_events）、`ic_decay[{lag, ic}]`、`health {ic_20d, psi, last_eval}`、`strategy_versions[]`、`pending_approval_id` | — |
-| `POST /factors/{id}/promote` | researcher 及以上 | `{"reason": str(≥10)}` → 202 `ApprovalOut`（kind=promote） | 前提是因子状态为 approved，否则 409；快照为合成数据时 409；如果已有 pending 的 promote 审批，返回 409 并附 `existing_approval_id`；写 `approvals(pending)` 和 `audit(approval.create)`；发 `NOTIFY notifications` |
+| `POST /factors/{id}/promote` | researcher 及以上 | `{"reason": str(≥10)}` → 202 `ApprovalOut`（kind=promote） | 前提是因子状态为 approved，否则 409；快照为合成数据时 409；如果已有 pending 的 promote 审批，返回 409 并附 `existing_approval_id`；写 `approvals(pending)`（`expires_at` 按创建时 `app_settings` 中的 `approval.ttl_hours` 计算）和 `audit(approval.create)`；发 `NOTIFY notifications` |
 | `POST /factors/{id}/retire` | researcher 及以上 | 同上，kind=retire | 前提是因子状态为 approved 或 production |
 
 这两个 POST 接口**只创建审批**（spec §5.7），因子的状态迁移在审批决策时完成。
@@ -409,11 +433,11 @@ sequenceDiagram
 | `GET/POST /admin/users`、`PATCH /admin/users/{id}` | 创建用户、修改角色、禁用用户（会使 token_version 加 1）；写 audit |
 | `GET /me/api-keys`、`POST /me/api-keys {name, role?, scopes?, expires_at?}`、`DELETE /me/api-keys/{id}` | 明文 Key 只在 201 响应中返回一次；写 audit |
 | `GET /admin/jobs?status=&kind=` | 查看 jobs 队列，包括 dead 状态的 job |
-| `POST /admin/jobs` `{kind, payload, force?: bool}` | 手动投递 job（见 §5.4）；`eval.run` 也通过这个接口触发 |
+| `POST /admin/jobs` `{kind, payload, force?: bool}` | 手动投递 job（见 §5.4）；`eval.run` 也通过这个接口触发。投递 `pipeline.daily(mode=replay)` 时在入队前同步校验 `replay_range`：与 HOLDOUT 或 RESERVED 重叠但 payload 没有 `allow_sealed_window: true` 时，直接返回 403 `sealed-window`，不入队（前端回放入口依赖这一行为，见 `frontend.md` §6.7） |
 | `POST /admin/jobs/{id}/retry` | 把 dead 的 job 重置为 queued，attempts 清零（jobs 没有 failed 状态） |
 | `POST /admin/schedules/daily/trigger` `{trade_date, from_step?: "data.update"|"pipeline.daily"|"monitor.daily", force?: bool}` | 手动触发每日任务链 |
-| `GET/PATCH /admin/settings` | ⊕ `app_settings` 表：默认预算、每日上限、`approval.allow_self`、审批 TTL。LLM 路由仍以 YAML 为准，这里只读 |
-| `GET /admin/audit/verify?from_id=` | 校验哈希链，返回 `{ok, checked, first_broken_id}` |
+| `GET/PATCH /admin/settings` | ⊕ `app_settings` 表：默认预算、每日上限、`approval.allow_self`、`approval.ttl_hours`（默认 168；只影响之后创建的 run 和之后创建的非 run 类审批，已有 run 以 cfg 快照为准，已有审批以其 `expires_at` 为准）。LLM 路由仍以 YAML 为准，这里只读 |
+| `GET /admin/audit/verify?from_id=` | 校验哈希链，返回 `{ok, checked, first_broken_chain_seq}`（校验按 `chain_seq` 排序，见 data-model.md §5） |
 
 ---
 
@@ -571,7 +595,7 @@ FROM next WHERE j.id = next.id RETURNING j.*;
 5. 下一个 worker 取到 job 后：研究图从 checkpoint 继续执行（`ainvoke(None, config)`）；pipeline 从第一个未完成的步骤继续（见 §5.3）。
 6. 如果进程被 SIGKILL 杀掉，由 reaper 回收，这种情况计入 attempts。
 
-> 工具层的副作用必须可以安全重入。如果某个节点在 checkpoint 之前被中断，重跑时 `factor.evaluate` 会以 `(run_id, canonical_hash, window)` 作为幂等键，返回已经写入的 trial，不会重复追加，否则全局 N 会虚增。详见 `tools-and-mcp.md`。
+> 工具层的副作用必须可以安全重入。如果某个节点在 checkpoint 之前被中断，重跑时 `factor.evaluate` 会按 trial 的 `idempotency_key`（格式只认 spec §5.6 trials 行那一份，例如 evaluate 为 `run:{run_id}:eval:{canonical_hash}:{split_id}:{horizon}:{sample_every}`）直接复用已有记录，返回第一次的结果，不新建 trial，否则全局 N 会虚增。详见 `tools-and-mcp.md`。
 
 ### 4.3 job 种类与 handler
 
@@ -580,9 +604,9 @@ FROM next WHERE j.id = next.id RETURNING j.*;
 | kind | payload | unique_key | 投递方 |
 |---|---|---|---|
 | `research.start` | `{run_id}` | `research.start:{run_id}` | `POST /runs` |
-| `research.resume` | `{run_id, approval_id, gate, decision: "approve"|"reject"|"expire", selected_candidate_keys?, names?, reason, decided_by}` | `research.resume:{approval_id}` | 审批决策，或 scheduler 的 `approval_expiry`（`decision=expire`） |
+| `research.resume` | `{run_id, approval_id, gate, decision: "approve"|"reject"|"expire", selected?, names?, reason, decided_by}`（字段与 ResumePayload 一致，`selected` 取自 DecisionIn.selected_candidate_keys） | `research.resume:{approval_id}` | 审批决策，或 scheduler 的 `approval_expiry` 经 `services.approvals.expire`（`decision=expire`，`decided_by=system:expiry`）；interactive run 不投递 |
 | `data.update` | `{trade_date, force: bool=false, sources?: ["eastmoney","sina"]}` | `data.update:{date}` | scheduler 或 admin |
-| `pipeline.daily` | `{trade_date, mode: "forward"|"replay", snapshot_id, strategy_version_id?, replay_range?: [a, b]}`（replay 只能回放已上线的 strategy_version） | `pipeline.daily:{date}` | data.update 成功后由 handler 投递，或 admin 手动投递 |
+| `pipeline.daily` | `{trade_date, mode: "forward"|"replay", snapshot_id, strategy_version_id?, replay_range?: [a, b], allow_sealed_window?: bool}`（replay 只能回放已上线的 strategy_version；`replay_range` 默认只允许落在 FORWARD 区间，与 HOLDOUT 或 RESERVED 重叠时要求 admin 投递并带 `allow_sealed_window=true`，写 ledger（trial，`tool=paper_replay`）和 audit_log，否则 `SealedWindowError`） | `pipeline.daily:{date}` | data.update 成功后由 handler 投递，或 admin 手动投递 |
 | `monitor.daily` | `{trade_date, pipeline_run_id?, upstream_status}` | `monitor.daily:{date}` | pipeline.daily 结束后（成功或最终失败）投递 |
 | `eval.run` | `{suite: "core"|"smoke", llm_overrides?: {}, cache_mode: "readonly"}` | `eval.run:{suite}:{uuid}` | `POST /admin/jobs` |
 
@@ -611,7 +635,8 @@ sequenceDiagram
     W->>DB: 检查 cancel_requested 和 stop_requested
   end
   alt 遇到 interrupt
-    W->>DB: 事务：UPSERT approvals(kind=gate, unique(run_id, gate), payload=interrupt.value, requested_by=run.created_by, expires_at=now()+TTL)<br/>+ run.status=awaiting_approval + agent_events(interrupt) + audit(approval.create) + NOTIFY
+    Note over G,DB: gate 节点在 interrupt() 之前调用 ApprovalWriter.ensure_pending(run_id, gate, round)（幂等）：<br/>approvals(kind=gate, unique(run_id, gate, round), payload, requested_by=run.created_by, expires_at=requested_at+cfg.approval.ttl_hours) + audit(approval.create)
+    W->>DB: 事务：run.status=awaiting_approval + agent_events(interrupt) + NOTIFY（worker 不写 approvals；若 cancel_requested=true，改为经 services.runs.cancel() 收尾，见 §2.2）
     W->>DB: job 成功（当前 job 结束，不占用 worker）
   else 到达 END
     W->>DB: run.status=completed，写 outcome；写 manifest；job 成功
@@ -620,8 +645,8 @@ sequenceDiagram
   end
 ```
 
-- **thread 与 run 的关系是 1:1**：`thread_id = run_id`，记录在 `research_runs.thread_id`。checkpoint 由 `AsyncPostgresSaver` 存放在 `lg` schema。一个 run 的生命周期内可能跨越多个 job：一次 start，每个 gate 一次 resume，外加重试；但始终只有一个 thread。
-- **审批写入放在 worker，不放在 gate 节点里**：节点被恢复时会从头重新执行，如果在节点里写审批就会重复插入。worker 在图返回 interrupt 之后用 UPSERT 写入，可以安全重入。
+- **thread 与 run 的关系是 1:1**（只针对研究型 run）：`thread_id = run_id`，记录在 `research_runs.thread_id`；interactive run 的 `thread_id` 为 NULL。checkpoint 由 `AsyncPostgresSaver` 存放在 `lg` schema。一个 run 的生命周期内可能跨越多个 job：一次 start，每个 gate 一次 resume，外加重试；但始终只有一个 thread。
+- **审批只由 gate 节点创建**（spec v1.3）：gate 节点通过 `ApprovalWriter.ensure_pending(run_id, gate, round)` 创建 holdout 和 register 审批（gate_register 内部调用 `registry.propose`，propose 再调用 `ensure_pending`）。唯一例外是 interactive run：register 审批在 MCP 调用 `registry.propose` 时由 services 调用 `ensure_pending` 创建（spec v1.3.1）。审批唯一性只由 `(run_id, gate, round)` 保证。节点被恢复时会从头重新执行，`ensure_pending` 按 `approvals_gate_once (run, gate, round)` 幂等，已存在时直接返回原记录，不会重复插入；gate_register 重跑时 propose 命中已有审批（同一 run、gate、round）直接返回该审批，不修改 factors（spec v1.3.1）。worker 和 API 都不 UPSERT 审批。
 - interrupt 的 value 就是候选卡片的数据（结构见 §2.3），由 critic 节点的确定性输出组装而成。
 - 预算耗尽属于正常路径，不是错误：图会直接进入 report（spec §5.4）。审批被拒或过期同样是正常路径，run 以 `completed` 结束，`outcome` 记录具体分支。
 
@@ -672,7 +697,7 @@ sequenceDiagram
 |---|---|---|
 | `daily_chain` | `cron(day_of_week="mon-fri", hour=16, minute=30)` | 如果是交易日，投递 `data.update`，`unique_key=data.update:{T}` |
 | `job_reaper` | 每 30 秒 | 回收心跳超时的 job（§4.2） |
-| `approval_expiry` | 每 10 分钟 | 把过期的 pending 审批设为 expired；gate 类投递 `research.resume(decision=expire)`（§2.3） |
+| `approval_expiry` | 每 10 分钟 | 对过期的 pending 审批逐条调用 `services.approvals.expire()`；研究型 run 的 gate 审批投递 `research.resume(decision=expire)`，interactive run 不投递（§2.3） |
 | `idempotency_gc` | 每天 03:00 | 删除 24 小时之前的 idempotency_keys |
 | `audit_verify` | 每天 02:00 | 校验哈希链；发现断裂时生成 P1 告警 |
 | `calendar_refresh` | 每月 1 日 08:00 | 更新交易日历 |
@@ -697,18 +722,19 @@ flowchart LR
 
 ## 6. CLI（`ap`）
 
-Typer 应用 `alphapilot.cli.main:app`。全局选项：`--api URL`（环境变量 `AP_API_URL`）、`--api-key`（环境变量 `AP_API_KEY`）、`--json`（输出机器可读格式）、`-v/--verbose`。
+Typer 应用 `alphapilot.cli.main:app`。全局选项：`--api URL`（环境变量 `AP_API_URL`）、`--api-key`（环境变量 `AP_API_KEY`；Postgres 存储下 MCP stdio 也用它确定 actor）、`--json`（输出机器可读格式）、`-v/--verbose`。
 
 **执行模式**：
 - **L = 本地（离线）**：直接调用 services、内核和 db，需要 `AP_DATABASE_URL`，或者在 M3 阶段使用内存存储。
 - **H = HTTP**：调用 API，需要 API Key。除 `research --interactive` 外，涉及审批的命令只走 HTTP。
 
-**本地身份**：L 模式必须设置 `AP_LOCAL_USER`，它对应 users 表中的一个用户（初始化时用 `ap user create <name> --role admin` 创建）；未设置或用户不存在时命令直接报错退出。本地调用 `services.approvals.decide()` 时，`decided_by` 记录的就是这个用户，审计中标记 `channel=cli_local`。M3 的内存存储会自动创建 `usr_local`。
+**本地身份**：只有会写审批或审计的 L 模式命令（M3 及以后，例如 `research --interactive`、带 `--allow-sealed-window` 的 `backtest run` 和 `trade paper --replay`）才需要本地身份；M1 和 M2 的命令不需要。`AP_LOCAL_USER` 对应 users 表中的一个用户，解析规则（spec v1.3.1）：使用内存存储时（M2 的 MCP stdio、M3）未设置则默认解析为自动创建的 `local` 用户；使用 Postgres 存储时（M4 及以后）必须设置，未设置或用户不存在时直接报错退出。本地调用 `services.approvals.decide()` 时，`decided_by` 记录的就是这个用户，审计中标记 `channel=cli_local`。内存存储（M2 的 MCP stdio、M3）自动创建本地用户（`username=local`，id 按 users.id 规则生成，即 `usr_` 加 ULID，角色为 admin，单人开发场景，spec v1.3.1）；M4 之后用 `ap user create <name> --role admin` 创建真实用户。`AP_LOCAL_USER` 只供 CLI 本地模式使用：MCP stdio 不读取它，内存存储下 actor 为 local 用户，Postgres 存储下由 `AP_API_KEY` 映射到对应用户（spec v1.3.1）。
 
 **信任边界**（spec §5.7、§8）：
-- `ap backtest run` 默认只评估 builtin 或 production 因子（`--factors builtin|production`），数据截断到当前 split 的 `is_end`。
-- 访问 HOLDOUT 或 RESERVED 区间必须是 admin 身份（`AP_LOCAL_USER` 对应的用户为 admin）并加 `--allow-sealed-window`，同时写入 ledger（trial，`tool=cli_backtest`）和 audit_log。
-- `ap trade paper --replay` 只能回放已上线的 strategy_version。
+- `ap backtest run` 默认只评估 builtin 或 production 因子（`--factors builtin|production`），`--from`/`--to` 默认取 strategy.yaml 的 `is_start`/`is_end`；`load_config()` 只校验 is_* 字段，oos_* 字段只在封存模式下使用。
+- 请求区间（包括 strategy.yaml 的 oos_* 段）与封存窗口重叠时，没有加开关就直接拒绝，返回 `SealedWindowError`（提示需要 admin 和 `--allow-sealed-window`），不做静默截断。golden 测试在测试代码中直接 import 内核，属于信任边界**之外**，不受 SealedWindowError 约束，结果也不能注册（spec v1.3.1）。
+- 访问 HOLDOUT 或 RESERVED 区间必须是 admin 身份（`AP_LOCAL_USER` 对应的用户为 admin）并加 `--allow-sealed-window`，同时写入 ledger（trial，`tool=cli_backtest`）和 audit_log。一次封存回测只写一条 trial，window 取所触及窗口中最敏感的一个（RESERVED > HOLDOUT > IS），并记录 `range_start`、`range_end`；区间只要与 HOLDOUT 有交集就填写 `holdout_window_id`，即使 window 记为 RESERVED（spec v1.3.1）；`idempotency_key=cli:{user_id}:{config_hash}:{from}:{to}`，重复执行直接复用已有记录。
+- `ap trade paper --replay A:B` 只能回放已上线的 strategy_version，默认只允许 FORWARD 区间（t > split.data_end 且晚于相关因子或策略的批准时间）。回放 HOLDOUT 或 RESERVED 时规则同 `ap backtest run`：admin 加 `--allow-sealed-window`，写 ledger（trial，`tool=paper_replay`，`idempotency_key=replay:{user_id}:{strategy_version}:{from}:{to}`）和 audit_log。CI 和演示用的 replay 只使用合成快照或 FORWARD 区间。
 - 研究网格 `run_study`、`run_grid` 只能使用 IS 区间。
 - 直接 import 内核库得到的结果在 ledger 中没有 trial，不能注册，也不能 promote。
 
@@ -719,8 +745,8 @@ ap
 │  ├─ update      [--date D] [--force] [--source eastmoney|sina] L  ap data update --date 2026-11-06
 │  ├─ status                                                   L   显示数据湖覆盖范围、最新交易日、合成数据标记
 │  └─ snapshot    [--note TEXT]                                L   创建快照并输出 snap_id 和哈希
-├─ backtest run   -c configs/strategy.yaml [--factors builtin|production] [--from A --to B]
-│                 [--allow-sealed-window] [--out DIR]   L   默认截断到 is_end；封存窗口需 admin，写 ledger 和 audit
+├─ backtest run   -c/--config configs/strategy.yaml [--factors builtin|production] [--from A --to B]
+│                 [--allow-sealed-window] [--out DIR]   L   默认区间 is_start..is_end；与封存窗口重叠且无开关时拒绝（SealedWindowError）；封存窗口需 admin，写 ledger 和 audit
 ├─ research "<goal>" [--llm role=provider:model]... [--budget N] [--usd X]
 │        [--holdout-limit K] [--interactive] [--follow]
 │        默认 H：POST /runs；加 --follow 时订阅 SSE，在终端显示时间线
@@ -742,7 +768,7 @@ ap
 │  ├─ show   <name>                                            H/L  通过 GET /factors?name= 查询
 │  ├─ promote <name> -r "<reason>"                             H   只创建审批
 │  └─ retire  <name> -r "<reason>"                             H
-├─ trade paper  --date D | --replay A:B [--acct paper-main]    L   --replay 只能回放已上线的 strategy_version
+├─ trade paper  --date D | --replay A:B [--allow-sealed-window] [--acct paper-main]   L   --replay 只能回放已上线的 strategy_version，默认只允许 FORWARD；封存窗口需 admin，写 ledger 和 audit
 ├─ monitor report --date D                                     L
 ├─ mcp serve  --profile research|ops [--transport stdio|http] [--port 8765]   L   默认预算：每会话 20 个 trial，每个 API key 每天 60 个
 ├─ serve      [--host 0.0.0.0 --port 8000 --workers 1]         L   uvicorn
@@ -755,7 +781,7 @@ ap
 └─ audit ⊕ verify [--from-id N]                                L
 ```
 
-退出码：0 成功；1 未知错误；2 用法错误；3 一般的 4xx problem；4 5xx；5 护栏或预算问题；6 409 冲突（例如 hard_fail、已被决策）；7 412（版本过期，提示重新执行 `review show`）。
+退出码：0 成功；1 未知错误；2 用法错误；3 一般的 4xx problem；4 5xx；5 护栏或预算问题（包括 `SealedWindowError`）；6 409 冲突（例如 hard_fail、已被决策）；7 412（版本过期，提示重新执行 `review show`）。
 
 示例：
 
@@ -830,12 +856,14 @@ ap jobs trigger-daily --date 2026-11-06 --from-step pipeline.daily --force
 ## 9. 待回填到 spec 和 data-model 的扩展项
 
 1. 新增 `services/` 应用服务层（§0）。
-2. 新增表：`idempotency_keys`、`revoked_tokens`、`app_settings`。
+2. 新增表：`idempotency_keys`、`revoked_tokens`、`app_settings`；`approval_items`（每个候选一行，含 `selected`，spec v1.3.1）；`hypothesis_trials`（假设与 trial 的多对多关系，spec v1.3.1）。
 3. 新增列：
    - `approvals.version`、`requested_by`、`self_approved`、`expires_at`（已在 spec v1.2 解决）；`decided_at`；
    - `research_runs.kind`（取值 `research | interactive`）、`created_by`、`cancel_requested`、`outcome`（已在 spec v1.2 解决）；`version`；
    - `jobs.status`、`locked_by`、`heartbeat_at`（已在 spec v1.2 解决）；`priority`、`max_attempts`、`locked_at`、`last_error`、`result`、`finished_at`（§4.1）；
-   - `trials.split_id`、`sample_every`（已在 spec v1.2 解决，需同步到 `data-model.md`）。
+   - `trials.split_id`、`sample_every`（已在 spec v1.2 解决，需同步到 `data-model.md`）；`trials.range_start`、`range_end`（spec v1.3.1）；
+   - `approvals.round`（与 run_id、gate 组成唯一约束 `approvals_gate_once`，spec v1.3.1）；`research_runs.thread_id` 改为可空（interactive 为 NULL，spec v1.3.1）；
+   - `splits.data_end`（qtc09 取 `auto`，即导入数据的最后一天，spec v1.3.1）。
 4. 新增 NOTIFY 通道：`run_status`、`notifications`、`jobs_new`。
 5. 新增端点：§2 中所有标记 ⊕ 的端点。其中 kill-switch 三个端点、`POST /admin/jobs`、`POST /admin/schedules/daily/trigger`、`/auth/*`、`/me/api-keys`、`/admin/users`、`GET /paper/{acct}/trades|reconciliation`、`GET /notifications/stream` 已在 spec v1.2 解决。
 6. 审批决策契约（`DecisionIn`、ResumePayload、过期走拒绝分支）、事件 schema 单一来源、CLI 本地身份与信任边界：已在 spec v1.2 解决。

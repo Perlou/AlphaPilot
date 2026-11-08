@@ -1,6 +1,6 @@
 # AlphaPilot Web 控制台详细设计
 
-> **状态**：草案（待评审）· **对应 spec 章节**：§2、§5.7、§5.8、§8（主文档 `docs/superpowers/specs/2026-11-08-alphapilot-design.md`）；接口细节见 `docs/design/api.md` · **最后更新**：2026-11-08（已对齐 spec v1.2）
+> **状态**：草案（待评审）· **对应 spec 章节**：§2、§5.7、§5.8、§8（主文档 `docs/superpowers/specs/2026-11-08-alphapilot-design.md`）；接口细节见 `docs/design/api.md` · **最后更新**：2026-11-08（已对齐 spec v1.3.1）
 >
 > 前端只做“展示加人工决策”，**不重复实现任何业务判定**：hard_fail、能否批准、是否 self_approved 等，都以服务端返回的 `viewer` 和 `block_reasons` 为准（见 api.md §2.3）。
 
@@ -378,7 +378,7 @@ export function useRunEvents(runId: string): RunEventsState {
 
 ```
 ┌ run_01JC9Z… · 低波动+动量反转                       ⏸ 等待审批（holdout） [去审批] [取消任务] ┐
-│ 快照 snap_…  2018-01~2025-02 · 切分 qtc09 · IS 2018-01~2022-12 · HOLDOUT 2023-02~2025-02-14 · horizon 5 · sample_every 5 · 模型截止 2026-10-17 │
+│ 快照 snap_…  2018-01~2025-02 · 切分 qtc09 · IS 2019-07~2022-12 · HOLDOUT 2023-01~2025-02-14 · horizon 5 · sample_every 5 · 模型截止 2026-10-17 │
 ├──────────────────────────────────────────────────────────────────────────────────────────┤
 │ ⚠ PSEUDO_OOS · 污染 full：holdout 结束日（2025-02-14）早于模型知识截止日（2026-10-17），holdout 结果可能已被模型“见过”│
 ├──────────────────────────────────────────────────────────────────────────────────────────┤
@@ -424,7 +424,7 @@ export function useRunEvents(runId: string): RunEventsState {
 - 一个 node_end 之后很久没有新的 node_start，并且 run 状态仍是 running 时（超过 120 秒），显示一行“等待中…”占位，避免用户误以为页面卡住了。
 
 **Trials tab**（`TrialTable`）
-- 列：#、窗口（IS 或 HOLDOUT 徽标）、表达式（等宽字体，过长时省略，悬停显示全文）、所属假设、IC、ICIR、t、p、前后半段 IC（两个小条形，符号相反时显示 ⚠）、覆盖率、最大相关、前视检测、p_holm、q_bh、DSR、hard_fail 和 warnings（chip）、证据等级。
+- 列：#、窗口（IS、HOLDOUT 或 RESERVED 徽标；FORWARD 不写入 trials 表，不会出现）、区间（`range_start`–`range_end`）、表达式（等宽字体，过长时省略，悬停显示全文）、所属假设、IC、ICIR、t、p、前后半段 IC（两个小条形，符号相反时显示 ⚠）、覆盖率、最大相关（只显示数值，trials 接口不返回相关因子名）、前视检测、p_holm、q_bh、DSR、hard_fail 和 warnings（chip）、证据等级。
 - 支持排序和列显隐。`?trial=42&field=icir` 会把该行滚动到可见区域，加 2 秒的高亮闪烁，并给对应的单元格加描边。
 - hard_fail 的行左侧显示红色竖条；candidate 行显示 ★。
 - 还没有任何 trial 时（例如仍在 plan 阶段），显示空态“尚未评估任何表达式”。
@@ -461,7 +461,7 @@ export function useRunEvents(runId: string): RunEventsState {
 - 状态为 completed 时，在标题旁显示 `outcome`（`registered`、`holdout_declined`、`holdout_failed`、`register_declined`、`negative_budget`、`negative_exhausted`、`llm_unavailable`，中文见 `i18n/enums.ts`）；阴性结论和审批被拒或过期都属于正常完成，不用错误色；
 - 状态为 failed 时，顶部显示错误摘要，内容取最后一条 error 事件（`exc_type` 和 `message`）；
 - cancelled 时置灰，并显示取消人和时间；
-- “取消任务”只有发起人或 admin 可以使用，并且需要二次确认。
+- “取消任务”只有发起人或 admin 可以使用，并且需要二次确认；确认框提示“该 run 名下所有待处理的审批都会作废，register 审批中的候选将被拒绝”（spec v1.3.1）。
 
 ### 6.4 审批中心（`/approvals`）★
 
@@ -498,7 +498,7 @@ export function useRunEvents(runId: string): RunEventsState {
 | 假设 | statement、rationale、family、expected_sign | rationale 默认折叠，显示两行 |
 | IS 指标 | ic_mean、icir、t、p、ic_h1、ic_h2、coverage、turnover | 前后半段 IC 符号相反时显示 ⚠ |
 | 多重检验 | p_holm、q_bh、n_trials_global、dsr | 用 ✓ 或 ✗ 对照阈值（0.05、0.10、0.95），并始终显示全局 N |
-| 相关性 | max_corr.value、with | 比较范围是 production 因子、approved 因子和本 run 的其他候选；超过 0.7 时显示 ⛔（对应 hard_fail） |
+| 相关性 | max_corr.value、with | 比较范围是 production 因子、approved 因子和本 run 的其他候选；超过 0.7 时显示 ⛔（对应 hard_fail）。`with` 只在对方是 production 因子、基线因子或本 run 的候选时是具体标识；审批人（JWT 人类会话）还能看到 approved 但未上线因子的真实名字（spec v1.3.1）；如果服务端返回 `"library_factor"`，前端显示为“因子库中的某个因子”，只展示数值，不尝试反查名字 |
 | 前视检测 | lookahead_ok | ✓ 或 ⛔ |
 | 判定 | hard_fail[]、warnings[] | 用 `i18n/enums.ts` 把代码映射成中文，例如 `lookahead_failed` 映射为“前视检测失败”，`max_corr_exceeded` 映射为“与 production/approved 因子或其他候选的相关性超过 0.7”，`low_coverage` 映射为“覆盖率低于 60%”，`not_significant` 映射为“Holm p ≥ 0.05 且 BH q ≥ 0.10” |
 | 评语 | critic_comment | 标注“LLM 评语，仅供参考，判定由确定性代码完成” |
@@ -509,8 +509,9 @@ export function useRunEvents(runId: string): RunEventsState {
 2. hard_fail 的候选：复选框禁用，卡片置灰并显示红色描边，tooltip 列出全部原因。
 3. holdout 的选择：已选数量达到 `holdout_limit` 后，其他候选的复选框变为禁用，提示“最多选 2 个”。没有选任何候选时，“批准”按钮禁用。提交体为 `DecisionIn {decision: "approve"|"reject", reason, selected_candidate_keys: string[], names?}`（见 api.md §2.3），`selected_candidate_keys` 取所选卡片的 candidate_key。
 4. 理由：去掉首尾空白后至少 10 个字符，最多 2000 个，显示实时计数。没有填写时两个按钮都禁用。
-5. register 审批：显示报告摘要和 faithfulness 状态，并提供“查看完整报告”链接（跳到 Run 详情的报告 tab），还要显示 HOLDOUT 指标（只有人类会话能看到）。每个候选有一个因子名输入框，默认填入 `suggested_name`（`registry.propose` 给出的建议名），审批人可以修改；前端按 `^[a-z][a-z0-9_]{2,40}$` 实时校验，提交时放进 `names`（key 为 candidate_key）。拒绝时提示“被拒的因子将进入终态 rejected，以后可以重新提交”。promote 审批：显示 strategy_diff（新增或移除的因子）。ops_action：显示 action、params 和证据链接（告警或日报）；Agent 建议的 action 只会是白名单 `pause_strategy | retire_factor | rerun_data_update | rerun_pipeline | reduce_gross | no_action`；`release_kill_switch` 是 admin 单独发起的审批，只有 admin 能决策。
-6. 过期：pending 审批默认 7 天过期（scheduler 每 10 分钟扫描一次）。详情页显示剩余时间；“已过期”tab 中的 gate 类审批注明“过期按拒绝处理，run 以 completed 结束（outcome 为 holdout_declined 或 register_declined）”，不显示为失败。
+5. register 审批：显示报告摘要和 faithfulness 状态，并提供“查看完整报告”链接（跳到 Run 详情的报告 tab），还要显示 HOLDOUT 指标（只有人类会话能看到）。每个候选有一个因子名输入框，默认填入 `suggested_name`（`registry.propose` 给出的建议名），审批人可以修改；前端按 `^[a-z][a-z0-9_]{2,40}$` 实时校验，提交时放进 `names`（key 为 candidate_key）。拒绝时提示“被拒的因子将进入终态 rejected，以后可以重新提交”。register 支持部分批准：候选卡片带复选框，`selected_candidate_keys` 只放勾选的 key（不传时服务端默认取全部可审候选）；没有被选中的候选会被改为 rejected，二次确认对话框中列出这些候选并提示“未选中的候选将被拒绝”。API 的 `selected_candidate_keys` 在数据库中对应 `approval_items.selected`（boolean），前端只使用 API 层字段。promote 审批：显示 strategy_diff（新增或移除的因子）。ops_action：显示 action、params 和证据链接（告警或日报）；Agent 建议的 action 只会是白名单 `pause_strategy | retire_factor | rerun_data_update | rerun_pipeline | reduce_gross | no_action`；`release_kill_switch` 是 admin 单独发起的审批，只有 admin 能决策。
+6. 过期：TTL 取 `app_settings` 中的 `approval.ttl_hours`（默认 168 小时）；run 类审批以创建 run 时复制进 cfg 快照的值为准，promote、retire、ops_action 在创建审批时读取当前值；前端一律只读 `expires_at`，不自行计算；scheduler 每 10 分钟扫描一次。详情页根据 `expires_at` 显示剩余时间；“已过期”tab 中的决策人显示为“系统”（`decided_by` 为 `system:expiry` 或 `system:cancel`，两者的 `decision.decision` 都是 `"expire"`，文案区分见第 7 条），理由直接展示服务端写入的 reason（超时为“审批超过 {ttl_hours} 小时未处理，系统自动过期”），前端不自行拼接。gate 类审批注明“过期按拒绝处理，run 以 completed 结束（outcome 为 holdout_declined 或 register_declined）”，不显示为失败；register 审批过期时其中所有候选都被改为 rejected。
+7. 已决审批的展示（spec v1.3.1）：数据来自 `ApprovalOut.decision {decision, reason, decided_by, decided_at}` 和 `candidates[].selected`，pending 时两者都为 null，此时不显示决策区块。详情页顶部显示决策结果、决策人、决策时间和 reason（服务端写入的原文，前端不拼接）。决策人按 `decided_by` 显示：用户是对象 `{id, display_name}`，显示 display_name；系统是字符串，`system:expiry` 显示“系统（审批过期）”；`system:cancel` 显示“系统（run 已取消）”，此时 reason 为 `run_cancelled`，映射为“run 已取消，审批自动作废”。部分批准时，`selected=true` 的候选卡片标注“已批准”（register 同时显示最终因子名），`selected=false` 的卡片置灰并标注“未选中，已拒绝”；整体拒绝或过期时所有候选都按未选中展示（过期和 run 取消时 `selected` 保持 null，以 `decision.decision` 判断）。复选框和按钮在已决状态下全部隐藏。
 
 **二次确认**（`ConfirmDecisionDialog`，使用 shadcn AlertDialog）
 
@@ -626,6 +627,7 @@ export function useRunEvents(runId: string): RunEventsState {
   - “手动暂停”调用 `POST /ops/kill-switch/engage`，需要二次确认，并填写理由。
   - 状态来自 `GET /ops/kill-switch`（`engaged`、`reason`、`engaged_at`、`engaged_by`、`release_approval_id`）。
   - 非 admin 用户看不到这两个按钮，只能看到状态。
+- **回放入口**（通过 `POST /admin/jobs` 投递 `pipeline.daily(mode=replay)`）：只对 admin 显示。区间选择默认只允许 FORWARD（晚于 split.data_end 且晚于策略批准时间）；所选区间与 HOLDOUT 或 RESERVED 重叠时显示警告“回放封存窗口需要勾选 allow_sealed_window，会写入 ledger（tool=paper_replay）和审计日志”，未勾选时禁用提交；勾选后 payload 带 `allow_sealed_window: true`。服务端返回 403 `sealed-window` 时原样展示 problem（字段名和错误码与 spec v1.3.1 一致）。
 - **对账面板**：`ok` 显示绿色 ✓（同时带图标和文字）；`mismatch` 显示 critical 颜色，并展开差异表（symbol、账簿数量、券商数量、差额）；`pending` 显示 ⟳。
 - **订单表**：状态 chip（已提交、已成交、部分成交、已拒绝、已撤销）；被拒绝的订单显示 `reject_reason`，例如“涨停无法买入”或“T+1 冻结”。
 - **成交表**：显示 fee 明细的 tooltip（佣金和印花税）。
@@ -656,7 +658,7 @@ export function useRunEvents(runId: string): RunEventsState {
 |---|---|---|
 | 用量 | `GET /llm/usage`：按天堆叠的柱状图（按 provider 或角色分组，可切换）；表格按角色和模型分组，显示调用次数、各类 token、费用、回退次数；显示今日花费与上限的对比 | 全部 |
 | 模型路由 | `GET /settings/llm-routing`：只读表格，列出角色、回退链、thinking/effort、knowledge_cutoff；注明“修改需要编辑 configs/llm.yaml 并重新部署” | 全部 |
-| 预算 | `GET/PATCH /admin/settings`：默认 run 预算、每日上限、`approval.allow_self`、审批 TTL；保存前二次确认 | admin |
+| 预算 | `GET/PATCH /admin/settings`：默认 run 预算、每日上限、`approval.allow_self`、`approval.ttl_hours`（默认 168，注明“只影响之后新建的 run 和之后发起的 promote/retire/ops 审批，已有审批不变”）；保存前二次确认 | admin |
 | API Keys | `GET/POST/DELETE /me/api-keys`：创建后用对话框**只显示一次**明文，提供复制按钮并提示“关闭后不能再查看”；可以设置 scope（`holdout:read` 默认不勾选，旁边说明风险） | 全部 |
 | 用户 | `GET/POST/PATCH /admin/users`：创建用户、修改角色、禁用用户 | admin |
 | 偏好 | 主题（跟随系统、浅色、深色）；**涨跌配色（红涨绿跌是默认值，可切换为绿涨红跌）**；数字密度 | 全部（存在 localStorage） |
@@ -772,7 +774,7 @@ test("研究主路径：创建 → 实时时间线 → holdout 审批 → 注册
   await page.getByRole("button", { name: "创建并查看" }).click();
   await expect(page).toHaveURL(/\/runs\/run_/);
   await expect(page.getByText("plan 开始")).toBeVisible();                         // SSE 实时推送
-  await expect(page.getByText(/interrupt gate_holdout/)).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText(/interrupt enter · gate holdout/)).toBeVisible({ timeout: 60_000 });
   await page.getByRole("link", { name: "去审批" }).first().click();
   await page.getByRole("checkbox", { name: /候选 #\d+/ }).first().check();
   await page.getByLabel("理由").fill("e2e：经济逻辑清晰，同意查看 holdout");
