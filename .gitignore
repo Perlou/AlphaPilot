@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.hypothesis/
+.import_linter_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+junit*.xml
+dist/
+
+# 本地配置与密钥
+.env
+
+# 数据湖与运行产物不入库
+/data/
+/outputs/
+
+# 编辑器与系统文件
+.DS_Store
+.idea/
+.vscode/
