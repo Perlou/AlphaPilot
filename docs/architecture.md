@@ -600,10 +600,19 @@ source_modules = ["alphapilot.tools", "alphapilot.llm"]
 forbidden_modules = ["sqlalchemy", "psycopg", "fastapi", "langgraph"]
 
 [[tool.importlinter.contracts]]
+name = "R5 llm 不碰数据与内核"
+type = "forbidden"
+source_modules = ["alphapilot.llm"]
+forbidden_modules = ["alphapilot.quant", "alphapilot.data", "alphapilot.trading"]
+
+[[tool.importlinter.contracts]]
 name = "R5 全仓库禁止 LangChain ChatModel（ADR-0005）"
 type = "forbidden"
 source_modules = ["alphapilot"]
-forbidden_modules = ["langchain", "langchain_core", "langchain_openai", "langchain_anthropic"]
+forbidden_modules = [
+    "langchain", "langchain_core", "langchain_openai", "langchain_anthropic",
+    "langchain_community", "langchain_deepseek", "langchain_ollama",
+]
 
 [[tool.importlinter.contracts]]
 name = "R6 Agent 只经 gateway 和 router"
@@ -616,7 +625,7 @@ allow_indirect_imports = true
 name = "R7 每日流水线中没有 LLM"
 type = "forbidden"
 source_modules = ["alphapilot.pipeline"]
-forbidden_modules = ["openai", "anthropic", "langgraph"]
+forbidden_modules = ["alphapilot.llm", "alphapilot.tools", "openai", "anthropic", "langgraph"]
 
 [[tool.importlinter.contracts]]
 name = "R8 db 不依赖内核实现与编排"
@@ -642,6 +651,8 @@ allow_indirect_imports = true
 
 - R8 中 `db` 需要 import `tools.context`（`TrialRecord`、`Reservation` 等端口类型）和 `agents.common.events`（`EventSink`）。分层契约允许这种向下的 import；R8 只禁止它依赖图的实现和内核实现。
 - R10 是语义规则，import-linter 无法表达，由 `tests/unit/tools/test_no_approval_path.py` 用 AST 扫描保证：`tools/`、`agents/`、`mcp/` 中不出现对 `decide` 的调用（见 `testing-and-evals.md` §8）。
+- layers 契约只禁止向上依赖和同层依赖。§5.1 中“向下但禁止”的方向（R5 的 llm → quant/data/trading，R7 的 pipeline → llm/tools）必须在 forbidden 契约中逐一列出。
+- grimp 会跳过没有 `__init__.py` 的目录，其中的模块对所有契约都不可见。所以 ruff 启用了 `INP001`，要求每个目录都有 `__init__.py`（`testing-and-evals.md` §10.3）。
 - 新增顶层包时，必须同时更新 `layers`；CI 中的 `tests/unit/test_layers_complete.py` 会断言 `alphapilot/` 下的每个顶层子包都出现在 L0 契约中。
 
 ---

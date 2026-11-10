@@ -842,7 +842,7 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP", "SIM", "C4", "PT", "RUF", "S", "DTZ", "T20",
-          "ASYNC", "PERF", "NPY", "PL", "TID", "N", "ERA", "RET", "ARG"]
+          "ASYNC", "PERF", "NPY", "PL", "TID", "N", "ERA", "RET", "ARG", "INP"]
 ignore = [
   "RUF001", "RUF002", "RUF003",   # 中文全角标点会被误判为易混淆字符
   "PLR0913",                      # 工具函数的参数多，由 pydantic 模型约束
@@ -851,7 +851,7 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "PLR2004", "ARG001", "T20"]
-"scripts/**" = ["T20"]
+"scripts/**" = ["T20", "INP001"]
 "src/alphapilot/cli/**" = ["T20"]
 
 [tool.ruff.lint.flake8-tidy-imports]
@@ -859,11 +859,16 @@ ban-relative-imports = "all"
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "langchain".msg = "ADR-0005：模型调用只走官方 SDK"
 "langchain_core".msg = "ADR-0005"
+"langchain_openai".msg = "ADR-0005：模型调用只走官方 SDK"
+"langchain_anthropic".msg = "ADR-0005：模型调用只走官方 SDK"
+"langchain_community".msg = "ADR-0005：模型调用只走官方 SDK"
+"langchain_deepseek".msg = "ADR-0005：模型调用只走官方 SDK"
+"langchain_ollama".msg = "ADR-0005：模型调用只走官方 SDK"
 "pickle".msg = "不要用 pickle 持久化；用 Parquet 或 JSON"
 "numpy.random.seed".msg = "用 np.random.default_rng(seed)"
 ```
 
-重点规则：`S307`（禁止 `eval`，DSL 必须走 AST 白名单）、`DTZ`（禁止 naive datetime，`architecture.md` §7.5）、`NPY002`（禁止旧式全局随机数）、`T20`（产品代码中禁止 `print`，MCP stdio 模式下 stdout 被 print 污染会直接破坏协议）。
+重点规则：`S307`（禁止 `eval`，DSL 必须走 AST 白名单）、`DTZ`（禁止 naive datetime，`architecture.md` §7.5）、`NPY002`（禁止旧式全局随机数）、`T20`（产品代码中禁止 `print`，MCP stdio 模式下 stdout 被 print 污染会直接破坏协议）、`INP001`（目录必须有 `__init__.py`，否则 import-linter 看不到其中的模块，见 `architecture.md` §5.2）。
 
 ### 10.4 import-linter
 
