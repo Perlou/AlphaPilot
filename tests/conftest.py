@@ -2,10 +2,13 @@
 
 import os
 import socket
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+from alphapilot.core.clock import FrozenClock
 
 PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 TESTS_DIR = Path(__file__).resolve().parent
@@ -13,9 +16,15 @@ TESTS_DIR = Path(__file__).resolve().parent
 # alphapilot 的模块不得在 import 时读环境变量，所以这几行放在 import 之后也不会有问题
 os.environ["AP_OFFLINE"] = "1"
 os.environ["AP_ENV"] = "test"
-# 哨兵放行 localhost，本机代理（127.0.0.1）会把请求转发到公网，所以必须清除代理变量
-for _name in PROXY_ENV_VARS:
-    os.environ.pop(_name, None)
+
+
+def _clear_proxy_env() -> None:
+    """哨兵放行 localhost，本机代理（127.0.0.1）会把请求转发到公网，所以必须清除代理变量。"""
+    for name in PROXY_ENV_VARS:
+        os.environ.pop(name, None)
+
+
+_clear_proxy_env()
 
 _MARKER_BY_DIR = {"unit": "unit", "golden": "golden", "agent": "agent", "integration": "integration", "evals": "eval"}
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -56,3 +65,9 @@ def _network_sentinel(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRe
 
     monkeypatch.setattr(socket.socket, "connect", guarded_connect)
     monkeypatch.setattr(socket.socket, "connect_ex", guarded_connect_ex)
+
+
+@pytest.fixture
+def frozen_clock() -> FrozenClock:
+    """固定在 2026-11-06 10:00（北京时间）的时钟。"""
+    return FrozenClock(datetime(2026, 11, 6, 2, 0, tzinfo=UTC))
