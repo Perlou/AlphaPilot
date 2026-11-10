@@ -2,24 +2,30 @@
 
 import os
 import socket
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-# alphapilot 的模块不得在 import 时读环境变量，所以这两行放在 import 之后也不会有问题
+PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+TESTS_DIR = Path(__file__).resolve().parent
+
+# alphapilot 的模块不得在 import 时读环境变量，所以这几行放在 import 之后也不会有问题
 os.environ["AP_OFFLINE"] = "1"
 os.environ["AP_ENV"] = "test"
+# 哨兵放行 localhost，本机代理（127.0.0.1）会把请求转发到公网，所以必须清除代理变量
+for _name in PROXY_ENV_VARS:
+    os.environ.pop(_name, None)
 
 _MARKER_BY_DIR = {"unit": "unit", "golden": "golden", "agent": "agent", "integration": "integration", "evals": "eval"}
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """tests/<层>/... 下的用例自动带上该层的 marker。按相对 tests/ 的路径判断，不受仓库所在目录名影响。"""
-    tests_dir = config.rootpath / "tests"
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """tests/<层>/... 下的用例自动带上该层的 marker。按相对 conftest 所在目录的路径判断，不依赖 rootdir。"""
     for item in items:
         try:
-            layer = item.path.relative_to(tests_dir).parts[0]
+            layer = item.path.resolve().relative_to(TESTS_DIR).parts[0]
         except ValueError:
             continue
         marker = _MARKER_BY_DIR.get(layer)
@@ -29,15 +35,24 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 @pytest.fixture(autouse=True)
 def _network_sentinel(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
-    """除 localhost 和 unix socket 之外的 socket.connect 一律抛错；integration 用例不受限制。"""
+    """除 localhost 和 unix socket 之外的 socket.connect / connect_ex 一律抛错；integration 用例不受限制。"""
     if request.node.get_closest_marker("integration"):
         return
     real_connect = socket.socket.connect
+    real_connect_ex = socket.socket.connect_ex
 
-    def guarded(self: socket.socket, address: Any) -> None:
-        if self.family == socket.AF_UNIX or (isinstance(address, tuple) and address[0] in _LOCAL_HOSTS):
-            real_connect(self, address)
+    def check(sock: socket.socket, address: Any) -> None:
+        if sock.family == socket.AF_UNIX or (isinstance(address, tuple) and address[0] in _LOCAL_HOSTS):
             return
         raise RuntimeError(f"测试中禁止访问网络：{address!r}")
 
-    monkeypatch.setattr(socket.socket, "connect", guarded)
+    def guarded_connect(self: socket.socket, address: Any) -> None:
+        check(self, address)
+        real_connect(self, address)
+
+    def guarded_connect_ex(self: socket.socket, address: Any) -> int:
+        check(self, address)
+        return real_connect_ex(self, address)
+
+    monkeypatch.setattr(socket.socket, "connect", guarded_connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", guarded_connect_ex)
