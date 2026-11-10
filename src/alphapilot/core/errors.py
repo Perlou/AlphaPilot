@@ -8,7 +8,13 @@ from typing import Any
 
 
 class AlphaPilotError(Exception):
-    """所有业务异常的根类型。"""
+    """所有业务异常的根类型。
+
+    跨进程传递（multiprocessing、进程池、M4 的 worker）依赖 pickle：BaseException
+    反序列化时调用 cls(*self.args)。所以子类的构造参数必须与 self.args 一一对应，
+    否则要实现 __reduce__；新增的构造参数必须有默认值。要按情况计算 retryable 时，
+    在 __init__ 中赋值，不要用只读 property，否则 mypy 会报覆盖可写属性。
+    """
 
     retryable: bool = False  # 普通属性：子类可在实例上按情况覆盖（例如按 HTTP 状态码）
 
