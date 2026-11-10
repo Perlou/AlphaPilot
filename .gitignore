@@ -16,6 +16,8 @@ dist/
 
 # 本地配置与密钥
 .env
+.env.*
+!.env.example
 
 # 数据湖与运行产物不入库
 /data/

@@ -5,6 +5,7 @@ description = "AlphaPilot：AI Agent 驱动、人工把关的 A 股量化研究�
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+  "pydantic>=2.14",
   "pydantic-settings>=2.16.2",
   "python-ulid>=4.1.0",
   "pyyaml>=6.0.2",
@@ -106,7 +107,7 @@ exclude = ["*.md"]   # ruff 默认会格式化 Markdown 里的 Python 代码块�
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP", "SIM", "C4", "PT", "RUF", "S", "DTZ", "T20",
-          "ASYNC", "PERF", "NPY", "PL", "TID", "N", "ERA", "RET", "ARG"]
+          "ASYNC", "PERF", "NPY", "PL", "TID", "N", "ERA", "RET", "ARG", "INP"]
 ignore = [
   "RUF001", "RUF002", "RUF003",   # 中文全角标点会被误判为易混淆字符
   "PLR0913",                      # 工具函数的参数多，由 pydantic 模型约束
@@ -117,7 +118,7 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "PLR2004", "ARG001", "T20"]
-"scripts/**" = ["T20"]
+"scripts/**" = ["T20", "INP001"]
 "src/alphapilot/cli/**" = ["T20"]
 
 [tool.ruff.lint.flake8-tidy-imports]
@@ -126,11 +127,16 @@ ban-relative-imports = "all"
 [tool.ruff.lint.flake8-tidy-imports.banned-api]
 "langchain".msg = "ADR-0005：模型调用只走官方 SDK"
 "langchain_core".msg = "ADR-0005：模型调用只走官方 SDK"
+"langchain_openai".msg = "ADR-0005：模型调用只走官方 SDK"
+"langchain_anthropic".msg = "ADR-0005：模型调用只走官方 SDK"
+"langchain_community".msg = "ADR-0005：模型调用只走官方 SDK"
+"langchain_deepseek".msg = "ADR-0005：模型调用只走官方 SDK"
+"langchain_ollama".msg = "ADR-0005：模型调用只走官方 SDK"
 "pickle".msg = "不要用 pickle 持久化；用 Parquet 或 JSON"
 "numpy.random.seed".msg = "用 np.random.default_rng(seed)"
 
 # ---------- import-linter（architecture.md §5.2）----------
-# R8（db 不依赖内核实现与编排）在 M4 建 db 时加入：它引用的 graph 模块现在还不存在，import-linter 会报错。
+# R8（db 不依赖内核实现与编排）在 M4 建 db 时加入；graph 模块用通配符 alphapilot.agents.*.graph，因为 monitor.graph 到 M6 才有。
 [tool.importlinter]
 root_package = "alphapilot"
 include_external_packages = true
@@ -180,10 +186,19 @@ source_modules = ["alphapilot.tools", "alphapilot.llm"]
 forbidden_modules = ["sqlalchemy", "psycopg", "fastapi", "langgraph"]
 
 [[tool.importlinter.contracts]]
+name = "R5 llm 不碰数据与内核"
+type = "forbidden"
+source_modules = ["alphapilot.llm"]
+forbidden_modules = ["alphapilot.quant", "alphapilot.data", "alphapilot.trading"]
+
+[[tool.importlinter.contracts]]
 name = "R5 全仓库禁止 LangChain ChatModel（ADR-0005）"
 type = "forbidden"
 source_modules = ["alphapilot"]
-forbidden_modules = ["langchain", "langchain_core", "langchain_openai", "langchain_anthropic"]
+forbidden_modules = [
+    "langchain", "langchain_core", "langchain_openai", "langchain_anthropic",
+    "langchain_community", "langchain_deepseek", "langchain_ollama",
+]
 
 [[tool.importlinter.contracts]]
 name = "R6 Agent 只经 gateway 和 router"
@@ -196,7 +211,7 @@ allow_indirect_imports = true
 name = "R7 每日流水线中没有 LLM"
 type = "forbidden"
 source_modules = ["alphapilot.pipeline"]
-forbidden_modules = ["openai", "anthropic", "langgraph"]
+forbidden_modules = ["alphapilot.llm", "alphapilot.tools", "openai", "anthropic", "langgraph"]
 
 [[tool.importlinter.contracts]]
 name = "R9 API 是薄适配层"
