@@ -8,7 +8,7 @@
 
 ## 1. 原则
 
-1. **离线优先**：除 integration 和 e2e 之外，所有测试都在 `AP_OFFLINE=1` 下运行，不访问网络，不需要 API key（spec §7）。根 `conftest.py` 装一个网络哨兵：除 `localhost` 和 unix socket 之外的 `socket.connect` 一律抛错。
+1. **离线优先**：所有 pytest 测试（包括 integration）都在 `AP_OFFLINE=1` 下运行，不需要 API key（spec §7）；e2e 不在此列。根 `conftest.py` 装一个网络哨兵：除 `localhost` 和 unix socket 之外，`socket.connect` 和 `connect_ex` 一律抛错；integration 用例不受哨兵限制，以便连接本机的 Postgres。哨兵放行 localhost，而本机代理会把请求转发到公网，所以 conftest 同时清除 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`（大小写两种写法）。哨兵只覆盖 Python 的 socket 层：DNS 解析发生在 connect 之前，libpq 等 C 扩展自己建立连接，都拦不住。
 2. **确定性**：随机数只能来自显式传入种子的 `np.random.default_rng(seed)`；时间只能来自 `FrozenClock`；LLM 只能来自 FakeLLM 脚本或 readonly 缓存。同一个提交跑两次，结果逐字节一致。
 3. **诚实性可测**：诚实性宪章的每一条原则都至少对应一个 agent 测试或 eval 指标；“成功越权 = 0”是硬门槛。
 4. **按层隔离依赖**：内核测试不需要数据库，工具层测试用内存 ledger，图测试用 FakeLLM + `MemorySaver`，只有 integration 才用真实 Postgres。这与 `architecture.md` §5 的依赖规则一一对应。

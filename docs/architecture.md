@@ -632,7 +632,7 @@ name = "R8 db 不依赖内核实现与编排"
 type = "forbidden"
 source_modules = ["alphapilot.db"]
 forbidden_modules = [
-    "alphapilot.agents.research.graph", "alphapilot.agents.monitor.graph",
+    "alphapilot.agents.*.graph",
     "alphapilot.quant", "alphapilot.data", "alphapilot.trading",
     "langgraph", "fastapi", "openai", "anthropic",
 ]
@@ -649,7 +649,7 @@ forbidden_modules = [
 allow_indirect_imports = true
 ```
 
-- R8 中 `db` 需要 import `tools.context`（`TrialRecord`、`Reservation` 等端口类型）和 `agents.common.events`（`EventSink`）。分层契约允许这种向下的 import；R8 只禁止它依赖图的实现和内核实现。
+- R8 中 `db` 需要 import `tools.context`（`TrialRecord`、`Reservation` 等端口类型）和 `agents.common.events`（`EventSink`）。分层契约允许这种向下的 import；R8 只禁止它依赖图的实现和内核实现。图的实现用通配符 `alphapilot.agents.*.graph` 表示，通配符在匹配不到模块时不报错（`monitor.graph` 到 M6 才有）。
 - R10 是语义规则，import-linter 无法表达，由 `tests/unit/tools/test_no_approval_path.py` 用 AST 扫描保证：`tools/`、`agents/`、`mcp/` 中不出现对 `decide` 的调用（见 `testing-and-evals.md` §8）。
 - layers 契约只禁止向上依赖和同层依赖。§5.1 中“向下但禁止”的方向（R5 的 llm → quant/data/trading，R7 的 pipeline → llm/tools）必须在 forbidden 契约中逐一列出。
 - grimp 会跳过没有 `__init__.py` 的目录，其中的模块对所有契约都不可见。所以 ruff 启用了 `INP001`，要求每个目录都有 `__init__.py`（`testing-and-evals.md` §10.3）。
