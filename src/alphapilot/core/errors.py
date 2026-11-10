@@ -4,13 +4,13 @@
 worker 按 retryable 决定是否重试（M4），CLI 把异常映射为退出码（api.md §6）。
 """
 
-from typing import Any, ClassVar
+from typing import Any
 
 
 class AlphaPilotError(Exception):
     """所有业务异常的根类型。"""
 
-    retryable: ClassVar[bool] = False
+    retryable: bool = False  # 普通属性：子类可在实例上按情况覆盖（例如按 HTTP 状态码）
 
 
 class ConfigError(AlphaPilotError):
@@ -24,7 +24,7 @@ class DomainError(AlphaPilotError):
 class PipelineError(DomainError):
     """流水线校验失败：中止，不生成半成品指令。steps 保存失败时的步骤记录。"""
 
-    def __init__(self, message: str = "") -> None:
+    def __init__(self, message: str) -> None:
         super().__init__(message)
         self.steps: list[Any] = []  # pipeline.StepLog 列表；core 不能依赖上层，所以这里用 Any
 
@@ -38,7 +38,7 @@ class SyntheticDataForbidden(DomainError):
 
 
 class GuardrailError(AlphaPilotError):
-    """护栏拦截。CLI 退出码 5。"""
+    """护栏或预算问题。CLI 退出码 5（api.md §6）。"""
 
 
 class SealedWindowError(GuardrailError):
@@ -48,13 +48,13 @@ class SealedWindowError(GuardrailError):
 class ProviderError(AlphaPilotError):
     """LLM 提供方错误，默认可以重试。"""
 
-    retryable: ClassVar[bool] = True
+    retryable: bool = True
 
 
 class InfraError(AlphaPilotError):
     """数据库、数据源等基础设施错误，默认可以重试。"""
 
-    retryable: ClassVar[bool] = True
+    retryable: bool = True
 
 
 class SourceUnavailable(InfraError):
