@@ -4,7 +4,7 @@
 worker 按 retryable 决定是否重试（M4），CLI 把异常映射为退出码（api.md §6）。
 """
 
-from typing import Any
+from typing import Any, Literal
 
 
 class AlphaPilotError(Exception):
@@ -44,11 +44,27 @@ class SyntheticDataForbidden(DomainError):
 
 
 class GuardrailError(AlphaPilotError):
-    """护栏或预算问题。CLI 退出码 5（api.md §6）。"""
+    """护栏或预算问题。CLI 退出码 5（api.md §6、tools-and-mcp.md §4.2）。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "E_GUARDRAIL",
+        severity: Literal["block", "warn"] = "block",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code: str = code
+        self.severity: Literal["block", "warn"] = severity
+        self.details: dict[str, Any] = dict(details) if details is not None else {}
 
 
 class SealedWindowError(GuardrailError):
     """请求区间与封存窗口（HOLDOUT、RESERVED）重叠，且没有获得授权（spec §5.7）。"""
+
+    def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message, code="E_DATA_CUTOFF", severity="block", details=details)
 
 
 class ProviderError(AlphaPilotError):

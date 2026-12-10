@@ -1,0 +1,23 @@
+# 研究与工具层护栏默认配置（对应 tools-and-mcp.md §4 & §5.4）
+
+research:
+  horizon: 5
+  sample_every: 5
+  k_hypotheses: 3
+  max_trials: 30
+  holdout_limit: 5
+  holdout_corr_threshold: 0.95
+  approval_ttl_hours: 168
+
+guards:
+  daily_trial_cap: 200
+  api_key_daily_cap: 60
+  session_rate_limit_per_min: 30
+  session_max_concurrent_trials: 1
+  max_items_default: 100
+  max_text_bytes: 32768
+  strict_redaction_in_test: true
+
+mcp:
+  default_trial_budget: 20
+  session_idle_timeout_s: 7200
