@@ -113,6 +113,12 @@ class TrialLedger(Protocol):
 
     def trial_moments(self, trial_ids: Sequence[int]) -> dict[int, tuple[int, float, float]]: ...
 
+    def is_trial_maps(
+        self,
+        *,
+        upto: int,
+    ) -> tuple[dict[int, float], dict[int, float], dict[int, int], dict[int, float], dict[int, float]]: ...
+
     def watermark(self) -> int: ...
 
     def holdout_records(self, holdout_window_id: str, *, tool: str | None = None) -> list[TrialRecord]: ...
@@ -406,6 +412,34 @@ class InMemoryLedger:
                 if rec is not None:
                     out[tid] = (rec.n_periods, rec.skew, rec.kurt)
             return out
+
+    def is_trial_maps(
+        self,
+        *,
+        upto: int,
+    ) -> tuple[dict[int, float], dict[int, float], dict[int, int], dict[int, float], dict[int, float]]:
+        with self._lock:
+            p_map: dict[int, float] = {}
+            sr_map: dict[int, float] = {}
+            n_map: dict[int, int] = {}
+            skew_map: dict[int, float] = {}
+            kurt_map: dict[int, float] = {}
+            for rec in self._records:
+                if rec.window != "IS" or rec.trial_id > upto:
+                    continue
+                p_val = 1.0 if rec.p_value is None or not np.isfinite(rec.p_value) else float(rec.p_value)
+                p_map[rec.trial_id] = p_val
+                n_map[rec.trial_id] = rec.n_periods
+                skew_map[rec.trial_id] = rec.skew
+                kurt_map[rec.trial_id] = rec.kurt
+                if (
+                    rec.tool == "factor.evaluate"
+                    and rec.status == "ok"
+                    and rec.icir is not None
+                    and np.isfinite(rec.icir)
+                ):
+                    sr_map[rec.trial_id] = float(rec.icir)
+            return p_map, sr_map, n_map, skew_map, kurt_map
 
     def watermark(self) -> int:
         with self._lock:
