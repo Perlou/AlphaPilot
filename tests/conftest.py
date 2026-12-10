@@ -1,5 +1,6 @@
 """测试全局约定（testing-and-evals.md §1）：离线运行、网络哨兵、按目录自动打 marker。"""
 
+import hashlib
 import logging
 import os
 import socket
@@ -8,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 import structlog
 
@@ -75,6 +77,14 @@ def _network_sentinel(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRe
 def frozen_clock() -> FrozenClock:
     """固定在 2026-11-06 10:00（北京时间）的时钟。"""
     return FrozenClock(datetime(2026, 11, 6, 2, 0, tzinfo=UTC))
+
+
+@pytest.fixture
+def rng(request: pytest.FixtureRequest) -> np.random.Generator:
+    """按用例 nodeid 经 sha256 派生的确定性随机数生成器（不受 PYTHONHASHSEED 影响）。"""
+    digest = hashlib.sha256(request.node.nodeid.encode("utf-8")).digest()
+    seed = int.from_bytes(digest[:8], "big")
+    return np.random.default_rng(seed)
 
 
 @pytest.fixture(autouse=True)

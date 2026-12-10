@@ -5,10 +5,18 @@ description = "AlphaPilot：AI Agent 驱动、人工把关的 A 股量化研究�
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+  "akshare>=1.20.0",
+  "duckdb>=2.0.0",
+  "numpy>=2.5.4",
+  "pandas>=3.1.1",
+  "pyarrow>=26.0.1",
   "pydantic>=2.14",
   "pydantic-settings>=2.16.2",
   "python-ulid>=4.1.0",
   "pyyaml>=6.0.2",
+  "scikit-learn>=1.9.1",
+  "scipy>=1.18.1",
+  "statsmodels>=0.15.0",
   "structlog>=26.1.0",
   "typer>=0.28.0",
   "tzdata>=2025.2",
@@ -22,6 +30,7 @@ dev = [
   "hypothesis>=6.170.0",
   "import-linter>=2.16",
   "mypy>=2.4.1",
+  "pandas-stubs>=3.0.0",
   "pytest>=9.2.0",
   "pytest-asyncio>=1.4.1",
   "pytest-cov>=7.1.0",
@@ -95,6 +104,10 @@ module = ["alphapilot.agents.*", "alphapilot.llm.*", "alphapilot.data.*", "alpha
           "alphapilot.pipeline.*", "alphapilot.db.*", "alphapilot.services.*", "alphapilot.api.*",
           "alphapilot.worker.*", "alphapilot.mcp.*", "alphapilot.evals.*", "alphapilot.cli.*"]
 disallow_untyped_defs = true
+
+[[tool.mypy.overrides]]                       # 缺少完整类型桩的科学计算与数据源库
+module = ["akshare.*", "duckdb.*", "pyarrow.*", "scipy.*", "sklearn.*", "statsmodels.*", "threadpoolctl.*"]
+ignore_missing_imports = true
 
 # ---------- ruff（testing-and-evals.md §10.3）----------
 [tool.ruff]
