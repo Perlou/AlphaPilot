@@ -1,0 +1,22 @@
+# Golden 已知数值差异登记表（quant-core.md §16–§17）
+divergences:
+  dsl.inner_inf:
+    issue_id: K10
+    description: "AlphaPilot 默认 strict_inf=True 在每次除法后即把 ±inf 转为 NaN；qtc 仅在最终输出替换。golden-qtc 显式传 strict_inf=False 以对齐 qtc。"
+    affects_golden_qtc: false
+  exec.fee_model:
+    issue_id: K11
+    description: "PaperExecutor 默认注入 CostModel.total（含最低佣金 5 元、印花税与过户费），而 qtc MockExchange 仅按固定比例佣金扣费。"
+    affects_golden_qtc: false
+  stats.emax_n1:
+    issue_id: K5
+    description: "expected_max_sr 在 n_trials <= 1 时返回 0.0（qtc bt_core 返回 -inf）。"
+    affects_golden_qtc: false
+  rules.chinext_pre_2020:
+    issue_id: K14
+    description: "board_rule(symbol, trade_date=d) 在 2020-08-24 前对创业板返回 10% 涨跌幅，之后返回 20%。"
+    affects_golden_qtc: false
+  models.hgb_sklearn_version:
+    issue_id: HGB-SKLEARN
+    description: "HistGradientBoostingRegressor 在 sklearn 1.9.x vs 1.10.x 间可能存在微小分裂差异；golden-qtc 对 hgb 试验按 sklearn 次版本容差校验。"
+    affects_golden_qtc: true

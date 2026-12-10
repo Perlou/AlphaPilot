@@ -11,8 +11,11 @@ from typing import Annotated
 import typer
 
 from alphapilot import __version__
+from alphapilot.cli.backtest import backtest_app
+from alphapilot.cli.data import data_app
 from alphapilot.core.errors import AlphaPilotError, GuardrailError
 from alphapilot.core.logging import configure_logging
+from alphapilot.core.runtime import configure_threads
 from alphapilot.core.settings import get_settings
 
 EXIT_UNKNOWN = 1
@@ -23,6 +26,8 @@ app = typer.Typer(
     help="AlphaPilot：AI Agent 驱动、人工把关的 A 股量化研究与交易平台。",
     no_args_is_help=True,
 )
+app.add_typer(data_app, name="data")
+app.add_typer(backtest_app, name="backtest")
 
 
 @app.callback()
@@ -32,6 +37,7 @@ def root(
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="输出 DEBUG 级别的日志。")] = False,
 ) -> None:
     """全局选项。日志写 stderr，stdout 只放命令结果。"""
+    configure_threads(4)
     settings = get_settings()
     if verbose:
         settings = settings.model_copy(update={"log_level": "DEBUG"})

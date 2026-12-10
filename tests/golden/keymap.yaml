@@ -1,0 +1,35 @@
+# qtc 中文指标键名 → AlphaPilot 英文 snake_case 键名映射（quant-core.md §7 / §17）
+ic_summary:
+  IC均值: ic_mean
+  IC标准差: ic_std
+  ICIR: icir
+  t值: t
+  IC>0占比: pos_ratio
+  期数: n
+
+grid_metrics:
+  样本内信息比率: is_information_ratio
+  样本内超额年化: is_excess_cagr
+  样本内年化收益: is_cagr
+  样本内Sharpe: is_sharpe
+  月均单边换手: monthly_turnover
+
+perf_summary:
+  期数: n_periods
+  年化收益: cagr
+  年化波动: ann_vol
+  Sharpe: sharpe
+  最大回撤: max_drawdown
+  回撤起点: dd_peak
+  回撤谷底: dd_trough
+  月胜率: win_rate
+  基准年化: bench_cagr
+  超额年化(几何): excess_cagr
+  超额月均: excess_mean
+  跟踪误差: tracking_error
+  信息比率: information_ratio
+  超额 t 值: excess_t
+  超额月胜率: excess_win_rate
+  月均单边换手: monthly_turnover
+  年化单边换手: annual_turnover
+  年化成本: annual_cost

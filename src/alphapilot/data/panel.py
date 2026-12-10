@@ -180,7 +180,8 @@ def build_panel(  # noqa: PLR0912, PLR0915
     for col in ("open", "high", "low", "close", "volume", "amount"):
         wide[col] = wide[col].mask(suspended)
 
-    # 后复权因子（阶梯序列对齐交易日历后 ffill，首个事件前填 1.0）
+    # 后复权因子（阶梯序列对齐交易日历后 ffill，首个除权事件前填 1.0；未上市前保持 NaN）
+    started_mask = wide["close"].notna().cummax()
     adj_long = lake.read_adj_factor(symbols=symbols, manifest=manifest)
     if adj_long.empty:
         adj_wide = pd.DataFrame(1.0, index=calendar, columns=info.index, dtype=float)
@@ -188,6 +189,7 @@ def build_panel(  # noqa: PLR0912, PLR0915
         adj_piv = adj_long.pivot(index="trade_date", columns="symbol", values="adj_factor").astype(float)
         union_idx = calendar.union(pd.DatetimeIndex(adj_piv.index)).sort_values()
         adj_wide = adj_piv.reindex(index=union_idx, columns=info.index).ffill().fillna(1.0).reindex(index=calendar)
+    adj_wide = adj_wide.where(started_mask)
     adj_wide.index.name = "date"
     adj_wide.columns.name = None
     wide["adj_factor"] = adj_wide

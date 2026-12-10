@@ -93,9 +93,19 @@ def upsert(
 
 
 def canonical_table_hash(table: pa.Table) -> str:
-    """计算规范化 Arrow Table 的内容 sha256（无压缩 IPC stream，去掉 pandas 元数据，与 Parquet 压缩无关）。"""
-    clean_schema = table.schema.remove_metadata()
-    clean_table = table.replace_schema_metadata(None).cast(clean_schema)
+    """计算规范化 Arrow Table 的内容 sha256（解码字典列 + 规范化空值缓冲 + 无压缩 IPC stream）。"""
+    cols: list[pa.Array] = []
+    normalized_fields: list[pa.Field] = []
+    for idx, field in enumerate(table.schema):
+        target_type = field.type.value_type if pa.types.is_dictionary(field.type) else field.type
+        arr = table.column(idx).cast(target_type).combine_chunks()
+        buffers = arr.buffers()
+        # 含 null（或冗余全 1 有效性位图）的列通过 Python 值重建，消除 null 槽位残留字节差异
+        if arr.null_count > 0 or (buffers and buffers[0] is not None):
+            arr = pa.array(arr.to_pylist(), type=target_type, from_pandas=False)
+        normalized_fields.append(pa.field(field.name, target_type, nullable=True))
+        cols.append(arr)
+    clean_table = pa.Table.from_arrays(cols, schema=pa.schema(normalized_fields))
     sink = pa.BufferOutputStream()
     with pa_ipc.new_stream(sink, clean_table.schema) as writer:
         writer.write_table(clean_table)
