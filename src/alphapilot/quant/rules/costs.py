@@ -71,3 +71,9 @@ class CostModel:
         as_of: date | datetime | pd.Timestamp | str | None = None,
     ) -> float:
         return self.fees(value, is_sell, as_of=as_of)["total"]
+
+
+def cost_rates(cost: CostModel, on: date | datetime | pd.Timestamp | str) -> tuple[float, float]:
+    """返回单边比例费率 (buy_rate, sell_rate)：买入 = 佣金 + 过户费 + 滑点；卖出另加当日印花税率。"""
+    buy = cost.commission_rate + cost.transfer_fee_rate + cost.slippage
+    return buy, buy + stamp_duty_rate_at(on)
