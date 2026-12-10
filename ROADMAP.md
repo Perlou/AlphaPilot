@@ -4,7 +4,7 @@
 >
 > 状态图例：✅ 完成 · 🔄 进行中 · ⏳ 未开始 · 🅾️ 可选
 
-**当前阶段：M1（量化内核迁移）⏳**
+**当前阶段：M2（工具层与 MCP）⏳**
 
 ---
 
@@ -24,18 +24,18 @@
 
 **验收**：`make check && uv run ap --help`
 
-## M1 · 量化内核迁移 ⏳
+## M1 · 量化内核迁移 ✅
 
-- [ ] M1 实施计划（`docs/superpowers/plans/`）
+- [x] M1 实施计划（`docs/superpowers/plans/2026-12-10-m1-quant-core.md`）
 
-- [ ] `data/`：数据源（东财、新浪、合成）、Sina 等比复权、Parquet 数据湖、DuckDB、质量检查、快照
-- [ ] `quant/`：rules、dsl（加 canonical_hash）、stats、factors、models、portfolio、backtest、research/splits
-- [ ] `trading/`：事件引擎、OMS、PositionBook、RiskEngine、模拟网关、事件日志与恢复
-- [ ] `pipeline/`：DailyPipeline
-- [ ] 去掉全部 `sys.path` hack
-- [ ] 迁移 qtc 测试：mini_quant、mini_trader、phase-01
-- [ ] golden 测试：与 qtc 输出一致（误差 1e-8 以内）
-- [ ] CLI：`ap data import-qtc | status | snapshot`、`ap backtest run`
+- [x] `data/`：数据源（东财、新浪、合成）、Sina 等比复权、Parquet 数据湖、DuckDB、质量检查、快照
+- [x] `quant/`：rules、dsl（加 canonical_hash）、stats、factors、models、portfolio、backtest、research/splits
+- [x] `trading/`：事件引擎、OMS、PositionBook、RiskEngine、模拟网关、事件日志与恢复
+- [x] `pipeline/`：DailyPipeline
+- [x] 去掉全部 `sys.path` hack
+- [x] 迁移 qtc 测试：mini_quant、mini_trader、phase-01
+- [x] golden 测试：与 qtc 输出一致（误差 1e-8 以内）
+- [x] CLI：`ap data import-qtc | status | snapshot`、`ap backtest run`
 
 **验收**：`AP_REQUIRE_GOLDEN=1 AP_OFFLINE=1 pytest tests/unit tests/golden` 全部通过（缺少 qtc 缓存时直接失败）；冒烟测试 `ap data import-qtc | status | snapshot`、`ap backtest run`
 
@@ -115,3 +115,4 @@
 |---|---|
 | 2026-11-08 | 初版：确定方向（Agent 研究加交易平台）、名称 AlphaPilot、技术栈 LangGraph 加 MCP、vnpy 定位、React 控制台 |
 | 2026-11-08 | 核心模型改为 DeepSeek V4（ADR-0008）；模型调用直接使用官方 SDK（ADR-0005） |
+| 2026-12-10 | 完成 M1（量化内核迁移）：`data/`、`quant/`、`trading/`、`pipeline/`、M1 CLI 与两层 golden 对拍测试全部通过验收 |

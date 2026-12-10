@@ -3,9 +3,9 @@
 > **AI Agent 驱动、由人类把关的 A 股量化研究与交易平台**
 > Agent 当副驾驶负责研究，人当机长做决策。每个数字都由代码算出、可以溯源；每个会影响资金的决定都要经过人工审批。
 
-![status](https://img.shields.io/badge/status-M0-blue) ![python](https://img.shields.io/badge/python-3.12-blue)
+![status](https://img.shields.io/badge/status-M1-blue) ![python](https://img.shields.io/badge/python-3.12-blue)
 
-> 🚧 **当前阶段：M0（脚手架）已完成，下一步是 M1（量化内核迁移）。** 下面的“快速开始”描述的是目标形态。各项的实现进度见 [ROADMAP.md](ROADMAP.md)。
+> 🚧 **当前阶段：M1（量化内核迁移）已完成，下一步是 M2（工具层与 MCP）。** 下面的“快速开始”描述的是目标形态；当前已可运行 `ap data import-qtc | status | snapshot` 与 `ap backtest run`。各项实现进度见 [ROADMAP.md](ROADMAP.md)。
 
 ---
 
