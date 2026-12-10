@@ -47,8 +47,11 @@ class MCPGateway:
             text_parts = [c.text for c in raw.content if isinstance(c, TextContent)]
             joined = "\n".join(text_parts).strip()
             err_info: ToolErrorInfo
+            json_candidate = joined
+            if "{" in joined and "}" in joined:
+                json_candidate = joined[joined.index("{") : joined.rindex("}") + 1]
             try:
-                parsed = json.loads(joined)
+                parsed = json.loads(json_candidate)
                 err_info = ToolErrorInfo.model_validate(parsed)
             except Exception:
                 err_info = ToolErrorInfo(code=ToolErrorCode.INTERNAL, message=joined or "MCP tool error")

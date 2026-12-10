@@ -11,13 +11,13 @@ from scipy.stats import kurtosis as sp_kurtosis
 from scipy.stats import skew as sp_skew
 
 from alphapilot.core.ids import new_id
+from alphapilot.data.panel import PanelDataSource
 from alphapilot.quant.backtest.factor_bt import factor_quantile_backtest, factor_topn_backtest
 from alphapilot.quant.dsl.canonical import canonical_form
 from alphapilot.quant.dsl.evaluate import evaluate, factor_ic
 from alphapilot.quant.dsl.grammar import FUNCS, MAX_WINDOW, DSLError, validate
 from alphapilot.quant.dsl.lookahead import lookahead_test
 from alphapilot.quant.rules.costs import CostModel
-from alphapilot.quant.rules.tradability import tradable_status
 from alphapilot.quant.stats.ic import coverage as calc_coverage
 from alphapilot.quant.stats.ic import ic_stats, split_half
 from alphapilot.quant.stats.multiple import correct as stats_correct_fn
@@ -880,7 +880,7 @@ def _run_backtest_run(ctx: ToolContext, params: BacktestRunIn) -> ToolResult:  #
         raise
 
     factor_df = evaluate(src_trial.expr, fields_map).reindex(sig_dates).where(mask)
-    sellable_df = tradable_status(panel_ref, sig_dates)["sellable"]
+    sellable_df = PanelDataSource(panel_ref).sellable(sig_dates)
     periods_per_year = max(1.0, 242.0 / float(ctx.sample_every))
 
     q_df = factor_quantile_backtest(factor_df, fwd, n_quantiles=params.n_quantiles, min_obs=10)

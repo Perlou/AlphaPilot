@@ -68,3 +68,7 @@ def main() -> None:
     except AlphaPilotError as exc:
         print(f"错误：{exc}", file=sys.stderr)
         raise SystemExit(exit_code_for(exc)) from exc
+
+
+if __name__ == "__main__":
+    main()

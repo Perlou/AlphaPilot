@@ -71,8 +71,12 @@ class SessionRegistry:
             sid = headers.get("mcp-session-id") or headers.get("Mcp-Session-Id")
             if sid:
                 return f"http:{sid}"
+        # mcp 2.3.0 中 ServerSession 按请求包装，底层的 _connection 在同一会话连接内恒定不变
         sess = getattr(mcp_ctx, "session", None)
         if sess is not None:
+            conn = getattr(sess, "_connection", None)
+            if conn is not None:
+                return f"conn:{id(conn)}"
             return f"session:{id(sess)}"
         return "stdio:default"
 

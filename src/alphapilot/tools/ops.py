@@ -27,7 +27,7 @@ _HEADING_NUM_RE = re.compile(r"(?m)^\s*#{1,6}\s+\d+(?:\.\d+)*\.?\s+")
 _LIST_MARKER_RE = re.compile(r"(?m)^\s*\d+\.\s+")
 _CODE_ID_RE = re.compile(r"\b(?:[036]\d{5}|(?:43|83|87|92)\d{4})(?:\.(?:SH|SZ|BJ|SSE|SZSE|BSE))?\b")
 _NUM_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_])([+-]?\d{1,3}(?:,\d{3})*(?:\.\d+)?|[+-]?\d+(?:\.\d+)?)(?:[eE]([+-]?\d+))?(%|bps|bp|万|亿)?"
+    r"(?<![A-Za-z0-9_])([+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?|[+-]?\d+(?:\.\d+)?)(?:[eE]([+-]?\d+))?(%|bps|bp|万|亿)?"
 )
 
 
