@@ -1,14 +1,18 @@
 """测试全局约定（testing-and-evals.md §1）：离线运行、网络哨兵、按目录自动打 marker。"""
 
+import logging
 import os
 import socket
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
+import structlog
 
 from alphapilot.core.clock import FrozenClock
+from alphapilot.core.settings import get_settings
 
 PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 TESTS_DIR = Path(__file__).resolve().parent
@@ -71,3 +75,22 @@ def _network_sentinel(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRe
 def frozen_clock() -> FrozenClock:
     """固定在 2026-11-06 10:00（北京时间）的时钟。"""
     return FrozenClock(datetime(2026, 11, 6, 2, 0, tzinfo=UTC))
+
+
+@pytest.fixture(autouse=True)
+def _fresh_settings() -> Iterator[None]:
+    """get_settings() 有进程内缓存；每个用例前后清空，避免环境变量的修改串到别的用例。"""
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _restore_logging() -> Iterator[None]:
+    """configure_logging 会替换 root handler；用例结束后恢复，避免日志写进已经关闭的流。"""
+    root = logging.getLogger()
+    handlers, level = root.handlers[:], root.level
+    yield
+    root.handlers[:] = handlers
+    root.setLevel(level)
+    structlog.reset_defaults()
