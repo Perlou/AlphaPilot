@@ -4,27 +4,29 @@
 >
 > 状态图例：✅ 完成 · 🔄 进行中 · ⏳ 未开始 · 🅾️ 可选
 
-**当前阶段：设计（M0 的文档部分）🔄**
+**当前阶段：M1（量化内核迁移）⏳**
 
 ---
 
-## M0 · 脚手架与设计文档 🔄
+## M0 · 脚手架与设计文档 ✅
 
 - [x] 设计规格书 `docs/superpowers/specs/2026-11-08-alphapilot-design.md`
 - [x] ADR 0001–0008、诚实性宪章、术语表、README
 - [x] 详细设计 `docs/design/*.md`（8 篇）与架构文档
-- [ ] spec 评审通过，并经项目所有者确认
-- [ ] M0–M1 实施计划（`docs/superpowers/plans/`）
-- [ ] uv 项目（`pyproject.toml`，src 布局）与 Makefile
-- [ ] ruff、mypy、pytest、import-linter 配置
-- [ ] `core/`：settings（pydantic-settings）、structlog 日志、错误类型、ID 生成
-- [ ] `ap` CLI 骨架（Typer）
-- [ ] `deploy/compose.yaml`（先只有 Postgres）
-- [ ] GitHub Actions CI（lint、typecheck、test）
+- [x] spec 评审通过，并经项目所有者确认
+- [x] M0 实施计划（`docs/superpowers/plans/2026-11-09-m0-scaffold.md`）
+- [x] uv 项目（`pyproject.toml`，src 布局）与 Makefile
+- [x] ruff、mypy、pytest、import-linter 配置
+- [x] `core/`：settings（pydantic-settings）、structlog 日志、错误类型、ID 生成、时钟
+- [x] `ap` CLI 骨架（Typer）
+- [x] `deploy/compose.yaml`（先只有 Postgres）
+- [x] GitHub Actions CI（lint、typecheck、test）
 
 **验收**：`make check && uv run ap --help`
 
 ## M1 · 量化内核迁移 ⏳
+
+- [ ] M1 实施计划（`docs/superpowers/plans/`）
 
 - [ ] `data/`：数据源（东财、新浪、合成）、Sina 等比复权、Parquet 数据湖、DuckDB、质量检查、快照
 - [ ] `quant/`：rules、dsl（加 canonical_hash）、stats、factors、models、portfolio、backtest、research/splits

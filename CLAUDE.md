@@ -17,17 +17,26 @@ AlphaPilot：AI Agent 驱动、人工把关的 A 股量化研究与交易平台�
 ## 分层与依赖方向
 
 ```
-cli / api / worker / mcp      （薄适配层，不放业务逻辑）
+cli                               （组合根，可以 import 任何层）
         ↓
-agents / pipeline             （编排）
+api | worker | mcp                （薄适配层，彼此独立）
         ↓
-tools                          （唯一的研究数据入口，护栏在这一层）
+services | evals                  （应用服务 / 评测，彼此独立）
         ↓
-quant / data / trading         （纯内核：不能 import db、llm、api、agents）
-llm / db                       （基础设施，由上层注入）
+db                                （基础设施：实现下层的 Protocol 端口）
+        ↓
+agents | pipeline                 （编排，彼此独立）
+        ↓
+tools | llm                       （唯一的研究数据入口与护栏 / LLM Router，彼此独立）
+        ↓
+trading | data                    （内核：交易 / 数据，彼此独立）
+        ↓
+quant                             （纯计算内核：不能 import data、trading、db、llm、api、agents）
+        ↓
+core                              （横切基础设施：settings、logging、errors、clock、ids、events）
 ```
 
-依赖方向由 import-linter 在 CI 中强制检查。`quant/`、`data/`、`trading/` 必须能在不连数据库、不调 LLM 的情况下单独测试。
+依赖方向由 import-linter 在 CI 中强制检查（见 `docs/architecture.md` §5.1–§5.2）。`quant/`、`data/`、`trading/` 必须能在不连数据库、不调 LLM 的情况下单独测试。
 
 ## 领域规则（迁移自 qtc，务必保持）
 
@@ -46,21 +55,22 @@ llm / db                       （基础设施，由上层注入）
 - 不传 `temperature`（thinking 模式和 Claude Opus 5/Sonnet 5 都不支持）。可复现性依靠 LLM 缓存回放。
 - 测试和 CI 一律使用 `AP_LLM_DEFAULT=fake:scripted`，不发起真实调用。真实调用必须由人手动触发，并受预算限制。
 
-## 开发命令（M0 之后可用）
+## 开发命令
 
 ```bash
-make setup      # uv sync（清华镜像）
-make check      # ruff、mypy、import-linter
-make test       # unit、golden、agent（AP_OFFLINE=1）
-make itest      # integration（需要 make up 启动 Postgres）
-make up / down  # docker compose
-make migrate    # alembic upgrade head
-make web        # pnpm -C web dev
+make setup      # uv sync --all-groups（清华镜像写在 pyproject.toml 中）
+make check      # ruff、mypy、import-linter、默认测试集（M0 验收：make check && uv run ap --help）
+make test       # 默认测试集（AP_OFFLINE=1，不含 integration 与 live_llm）
+make fmt        # ruff 自动修复并格式化
+make up / down  # docker compose（M0 只有 Postgres）
+make itest      # integration（M4 加入，需要 make up）
+make migrate    # alembic upgrade head（M4 加入）
+make web        # pnpm -C web dev（M5 加入）
 ```
 
 ## 环境注意事项
 
-- **uv 安装依赖必须加清华镜像** `-i https://pypi.tuna.tsinghua.edu.cn/simple`，默认的 PyPI 源极慢。
+- **依赖从清华镜像安装**：镜像已写在 `pyproject.toml` 的 `[[tool.uv.index]]` 中，`uv lock`、`uv sync` 不需要再加 `-i`。
 - macOS 没有 `timeout` 命令。
 - 本机设置了 `https_proxy=127.0.0.1:7897`。东财、新浪和 `api.deepseek.com` 需要加入 `NO_PROXY`。
 - 密钥（`DEEPSEEK_API_KEY`、可选的 `ANTHROPIC_API_KEY`）只从环境变量或 `.env` 读取，**不入库、不进日志**。

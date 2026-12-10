@@ -3,9 +3,9 @@
 > **AI Agent 驱动、由人类把关的 A 股量化研究与交易平台**
 > Agent 当副驾驶负责研究，人当机长做决策。每个数字都由代码算出、可以溯源；每个会影响资金的决定都要经过人工审批。
 
-![status](https://img.shields.io/badge/status-design-blue) ![python](https://img.shields.io/badge/python-3.12-blue)
+![status](https://img.shields.io/badge/status-M0-blue) ![python](https://img.shields.io/badge/python-3.12-blue)
 
-> 🚧 **当前阶段：设计完成，准备进入 M0（脚手架）。** 下面的“快速开始”描述的是目标形态。各项的实现进度见 [ROADMAP.md](ROADMAP.md)。
+> 🚧 **当前阶段：M0（脚手架）已完成，下一步是 M1（量化内核迁移）。** 下面的“快速开始”描述的是目标形态。各项的实现进度见 [ROADMAP.md](ROADMAP.md)。
 
 ---
 
@@ -59,7 +59,7 @@ make setup
 make up && make migrate
 
 # 3. 导入 qtc 课程的数据缓存（可选，可以避免重新下载）
-uv run ap data import-qtc --from ../qtc/data/cache
+uv run ap data import-qtc --src ../qtc/data/cache
 
 # 4. 离线跑一次研究（FakeLLM，不需要 API key）
 AP_OFFLINE=1 uv run ap research "低波动+动量反转" --llm fake --interactive
