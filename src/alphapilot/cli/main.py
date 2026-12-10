@@ -13,6 +13,7 @@ import typer
 from alphapilot import __version__
 from alphapilot.cli.backtest import backtest_app
 from alphapilot.cli.data import data_app
+from alphapilot.cli.mcp import mcp_app
 from alphapilot.core.errors import AlphaPilotError, GuardrailError
 from alphapilot.core.logging import configure_logging
 from alphapilot.core.runtime import configure_threads
@@ -28,6 +29,7 @@ app = typer.Typer(
 )
 app.add_typer(data_app, name="data")
 app.add_typer(backtest_app, name="backtest")
+app.add_typer(mcp_app, name="mcp")
 
 
 @app.callback()
