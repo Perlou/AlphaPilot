@@ -1,0 +1,25 @@
+# 股票池与默认切分配置（quant-core.md §4.7 / §12.1）
+default: course_panel_v1
+
+universes:
+  course_panel_v1:
+    kind: static_list
+    price_start: "2018-01-01"
+    price_end: "2025-02-28"
+    source: qtc_import
+  hs300_current:
+    kind: index_current
+    index_code: "000300"
+    price_start: "2018-01-01"
+    price_end: null
+
+splits:
+  default: qtc09
+  qtc09:
+    is_start: "2019-07-01"
+    is_end: "2022-12-31"
+    embargo_days: 0
+    holdout_start: "2023-01-01"
+    holdout_end: "2025-02-14"
+    data_end: "2025-02-28"
+    description: "qtc Phase 10 09 课默认样本切分"
