@@ -41,7 +41,7 @@
 
 - **规则**：每个结论都要标注 `evidence_level`：
   - `IS`：样本内；
-  - `PSEUDO_OOS`：HOLDOUT 区间结束早于所用模型中最晚的知识截止日。LLM 可能“见过”这段行情，所以这不是真正的样本外；
+  - `PSEUDO_OOS`：HOLDOUT 区间**一律**记为 `PSEUDO_OOS`（另附 `contamination` 标签：`full` / `partial` / `none` / `unknown`，与所用模型中最晚的 `knowledge_cutoff` 比较）。即使窗口晚于截止日，数据在批准前也已存在，因此仍不是真正的样本外；
   - `TRUE_OOS`：批准之后的真实时间，即 forward 模拟盘。只有这一级算真正的验证。
 - **机制**：
   - 每个模型在配置中登记 `knowledge_cutoff`；官方没有公布时，**保守地取发布日期**；
@@ -95,7 +95,7 @@
 
 上述原则覆盖 AlphaPilot 的**所有系统入口**：Agent、MCP、API 和 CLI。
 
-- CLI 回测默认只评估 builtin 或 production 因子，并截断到 IS 区间末尾。要访问封存窗口（HOLDOUT 或 RESERVED），必须由 admin 显式加开关，并且这次访问同样写入 ledger 和审计日志。
+- CLI 回测默认只评估 builtin 或 production 因子，默认区间取 `strategy.yaml` 的 IS 区间；请求区间（含 `oos_*`）只要与封存窗口（HOLDOUT 或 RESERVED）重叠且未加开关，直接拒绝（`SealedWindowError`），**不做静默截断**。要访问封存窗口，必须由 admin 显式加 `--allow-sealed-window` 开关，并且这次访问同样写入 ledger 和审计日志。
 - 在 Python 里直接 import 内核库计算，属于**信任边界之外**，系统无法阻止，因为有代码权限的人总能自己算。但这类结果在 ledger 中没有 trial 记录，**不能注册，也不能 promote**。也就是说，系统保证的是“进入因子库和生产环境的东西都经过了完整的诚实性流程”，而不是“没有人能看到数据”。
 
 ## 系统级诚实性指标

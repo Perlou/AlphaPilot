@@ -1,6 +1,6 @@
 # 工具层与 MCP 详细设计
 
-> **状态**：草案（M0），等待评审 · **对应 spec 章节**：§3（分层原则 2）、§5.3、§5.7（auth、CLI）、§6.3、§7（安全）、§8 · **最后更新**：2026-11-08（已对齐 spec v1.3.1）
+> **状态**：草案（M0），等待评审 · **对应 spec 章节**：§3（分层原则 2）、§5.3、§5.7（auth、CLI）、§6.3、§7（安全）、§8 · **最后更新**：2026-12-10（已对齐 spec v1.3.2）
 > 以 spec 为准。本文对 spec 的增补都标了 **〔增补〕**。相关文档：`agents.md`、`llm-router.md`。
 
 ---
@@ -75,13 +75,22 @@ class ToolContext:
 
 ```python
 class TrialLedger(Protocol):
-    def reserve(self, run_id: str, n: int = 1) -> Reservation: ...   # 原子检查 run 级预算、项目日上限和 API key 日上限，不够时抛 BudgetExceeded
-    def append(self, rec: TrialRecord, res: Reservation, idempotency_key: str) -> int: ...  # 返回 trial_id；幂等
+    def reserve(
+        self,
+        run_id: str,
+        n: int = 1,
+        *,
+        pool: Literal["explore", "post_gate"] = "explore",
+        api_key_id: str | None = None,
+        day: date | None = None,
+    ) -> Reservation: ...   # 在短事务内写 trial_reservations 并原子检查 run/项目日/API key 上限，不够时抛 BudgetExceeded
+    def append(self, rec: TrialRecord, res: Reservation, idempotency_key: str) -> int: ...  # 返回 trial_id；幂等，并删除对应 reservation
     def release(self, res: Reservation) -> None: ...                 # 没有接触数据就失败时（例如 DSL 非法），归还预留
-    def find(self, *, canonical_hash: str, snapshot_id: str, split_id: str, horizon: int, sample_every: int, window: str) -> TrialRecord | None: ...
+    def find(self, *, canonical_hash: str, snapshot_id: str, split_id: str, horizon: int, sample_every: int, window: str) -> TrialRecord | None: ...  # 仅查 tool='factor.evaluate'
     def count(self, *, window: str = "IS", upto: int | None = None) -> int: ...
     def pvalues(self, *, window: str = "IS", upto: int) -> np.ndarray: ...   # 没有 p 值的记为 1.0
-    def icirs(self, *, window: str = "IS", upto: int) -> np.ndarray: ...
+    def icirs(self, *, window: str = "IS", upto: int) -> np.ndarray: ...     # 仅含 tool='factor.evaluate' 且 status='ok'
+    def trial_moments(self, trial_ids: Sequence[int]) -> dict[int, tuple[int, float, float]]: ...  # {id: (n_periods, skew, kurt)}，供 DSR 使用
     def watermark(self) -> int: ...                                  # 当前最大 trial_id
     def holdout_records(self, holdout_window_id: str) -> list[TrialRecord]: ...
 ```
@@ -95,7 +104,7 @@ class TrialLedger(Protocol):
 | 来源 | 格式 |
 |---|---|
 | 研究图中的 evaluate | `run:{run_id}:eval:{canonical_hash}:{split_id}:{horizon}:{sample_every}` |
-| 研究图中的 backtest | `run:{run_id}:bt:{canonical_hash}:{window}` |
+| 研究图中的 backtest | `run:{run_id}:bt:{canonical_hash}:{window}:{method}:{top_n}:{n_quantiles}` |
 | holdout | `run:{run_id}:ho:{canonical_hash}` |
 | CLI 封存回测 | `cli:{user_id}:{config_hash}:{from}:{to}` |
 | 封存回放 | `replay:{user_id}:{strategy_version}:{from}:{to}` |
@@ -131,6 +140,7 @@ class ToolResult(BaseModel):
 class ToolSpec:
     name: str                     # 规范名 "<domain>.<verb>"
     wire_name: str                # MCP 名和 LLM function 名，见 §6
+    description: str              # 工具说明，注册到 MCP 与 LLM tool schema
     profiles: frozenset[str]      # {"research"}、{"ops"}、{"internal"}
     counts_trial: bool
     input_model: type[BaseModel]  # model_config = ConfigDict(extra="forbid")
@@ -160,9 +170,11 @@ class InProcessGateway:
         p = spec.input_model.model_validate(params)            # 不通过时返回 E_INVALID_PARAMS
         for g in spec.guards: g.before(ctx, spec, p)           # 可能抛 GuardrailError
         res = run_with_timeout(spec.fn, ctx, p.model_dump(), timeout=spec.timeout_s)  # 超时返回 E_TIMEOUT
-        res.data = spec.output_model.model_validate(res.data).model_dump()
-        res = redact(res, ctx)                                 # 护栏 G5
-        for g in spec.guards: g.after(ctx, spec, res)
+        if res.ok and res.data is not None:
+            res.data = spec.output_model.model_validate(res.data).model_dump()
+        res = redact(res, ctx)                                 # 护栏 G5：成功与失败路径（error.message/details/warnings）均脱敏
+        if res.ok:
+            for g in spec.guards: g.after(ctx, spec, res)
         self.events.emit(ctx.run_id, node=current_node(), type="tool", payload=summarize(spec, p, res))
         return res
         # 捕获到 GuardrailError 时：写 agent_events(type=guardrail) 和 audit_log(action="guardrail.block")，返回 ok=False
@@ -259,7 +271,7 @@ class InProcessGateway:
   2. 用 `ledger.find(canonical_hash, snapshot_id, split_id, horizon, sample_every, window="IS")` 查找（这五项就是 IS 指标的复用键，研究默认 `horizon=5`、`sample_every=5`）。已经存在时返回 `reused=true` 和已有的 trial_id，**不新建 trial**，也不扣预算，同时加一条警告 `W_DUPLICATE`。
   3. `ledger.reserve()`。
   4. 用 `IsDataView` 求值（受 G1 约束），得到 IC 序列（Rank IC）以及各项统计量，并执行 `lookahead_test`，再计算与 production 和 approved 因子的最大相关。
-  5. `ledger.append()`：无论结果是 `ok` 还是 `error`，都会写入 trial，并计入 N。
+  5. `ledger.append()`：无论结果是 `ok` 还是 `error`，都会写入 trial，并计入 N；若传入 `hypothesis_ref`（解析为 `hypotheses.id`），同时追加 `hypothesis_trials(reused=false)`（查重复用时也追加 `reused=true`）。
 - 脱敏（spec v1.3 A2）：对 agent 和 mcp-client 调用者，`max_corr` 只返回数值；`max_corr_with` 只在对方是 production 因子、基线因子或本 run 内的候选时给出标识（因子名或候选 key），其他情况（approved 但还没上线的因子）一律写成 `"library_factor"`，避免暴露 production 和基线因子以外的因子名（spec §8.3）。
 - 示例：`factor_evaluate({"expr":"-ts_std(ret, 20)","hypothesis_ref":"r_8f2:3"})` 返回 `{"trial_id":42,"status":"ok","metrics":{"ic":0.031,"t":2.71,"p":0.007,"coverage":0.93,"lookahead_ok":true,"max_corr":0.41,…}}`
 
@@ -279,7 +291,7 @@ class InProcessGateway:
 |---|---|---|---|
 | research（只能用 IS）；internal（可用 HOLDOUT） | **是** | G1、G2；HOLDOUT 时加 G3 | E_NOT_FOUND、E_BUDGET_*、E_HOLDOUT_* |
 
-- 输入：`{"type":"object","additionalProperties":false,"required":["trial_id"],"properties":{"trial_id":{"type":"integer"},"method":{"enum":["topn","quantile"],"default":"topn"},"top_n":{"type":"integer","minimum":10,"maximum":100,"default":30},"n_quantiles":{"enum":[5,10],"default":5}}}`。internal profile 还接受 `window: "IS"|"HOLDOUT"` 和 `approval_id`，research profile 的输入模型里**没有这两个字段**，传了会因 `extra="forbid"` 被拒绝。`RESERVED` 窗口不对任何工具开放，只能经 CLI 封存回测（admin + `--allow-sealed-window`）访问。幂等键为 `run:{run_id}:bt:{canonical_hash}:{window}`，重复请求直接复用第一次的结果。
+- 输入：`{"type":"object","additionalProperties":false,"required":["trial_id"],"properties":{"trial_id":{"type":"integer"},"method":{"enum":["topn","quantile"],"default":"topn"},"top_n":{"type":"integer","minimum":10,"maximum":100,"default":30},"n_quantiles":{"enum":[5,10],"default":5}}}`。internal profile 还接受 `window: "IS"|"HOLDOUT"` 和 `approval_id`，research profile 的输入模型里**没有这两个字段**，传了会因 `extra="forbid"` 被拒绝。`RESERVED` 窗口不对任何工具开放，只能经 CLI 封存回测（admin + `--allow-sealed-window`）访问。幂等键为 `run:{run_id}:bt:{canonical_hash}:{window}:{method}:{top_n}:{n_quantiles}`，重复请求直接复用第一次的结果。
 - 输出：`{"backtest_id":str,"trial_id":int,"bt_trial_id":int,"window":"IS"|"HOLDOUT","metrics":{"ann_ret":num,"ann_vol":num,"sharpe":num,"mdd":num,"turnover":num,"cost_drag":num,"quantile_returns":[num],"monotonic":bool}}`
 - 只能对已有的 ok trial 运行（spec §5.3）。成本用 `quant/rules` 的默认设置：佣金、印花税和一手 100 股。返回值中**不包含**带日期的 NAV 序列；NAV 的 Parquet 路径只写入 backtests 表，供 Web 端读取。
 - 示例：`backtest_run({"trial_id":42,"method":"quantile","n_quantiles":5})`
@@ -303,7 +315,7 @@ class InProcessGateway:
 
 - 输入：`{"type":"object","additionalProperties":false,"properties":{"canonical_hash":{"type":"string"},"family":{"type":"string"},"scope":{"enum":["self","all"],"default":"all"},"status":{"enum":["ok","error","all"],"default":"ok"},"order":{"enum":["recent","abs_t"],"default":"recent"},"limit":{"type":"integer","minimum":1,"maximum":100,"default":30},"offset":{"type":"integer","minimum":0,"default":0}}}`
 - 输出：`{"total":int,"items":[{"trial_id":int,"expr":str,"canonical_hash":str,"family":str|null,"status":str,"metrics":ISMetrics|null,"ic_sign":-1|0|1,"abs_t_bucket":"<1"|"1-2"|"2-3"|">3"}]}`
-- 按调用者区分：`actor.kind=="agent"` 时，`metrics` 为 null，只返回 `ic_sign` 和 `abs_t_bucket`（agents.md §2.2）；`user` 和 `mcp-client` 可以拿到完整的 IS 指标，但 `max_corr` 只返回数值。**对 mcp-client 不返回 `max_corr_with` 的具体名字**（spec v1.3 A2，有相关对象时一律写 `"library_factor"`）；agent 拿不到 `metrics`，所以也拿不到 `max_corr` 和 `max_corr_with`。**无论谁调用，都不返回 holdout 结果，也不透露某个表达式是否做过 holdout。**
+- 按调用者区分：`actor.kind=="agent"` 时，`metrics` 为 null，只返回 `ic_sign` 和 `abs_t_bucket`（agents.md §2.2）；`user` 和 `mcp-client` 可以拿到完整的 IS 指标，但 `max_corr` 只返回数值。**对 `mcp-client` 不返回 `max_corr_with` 字段（或置为 `null`）**（spec v1.3.1，比 `factor.evaluate` 更严格）；agent 拿不到 `metrics`，所以也拿不到 `max_corr` 和 `max_corr_with`。**无论谁调用，都不返回 holdout 结果，也不透露某个表达式是否做过 holdout。**
 - 示例：`research_trials({"family":"volatility","order":"abs_t","limit":10})`
 
 #### `registry.list` → `registry_list`
@@ -324,7 +336,7 @@ class InProcessGateway:
 | research | 否 | G4（只能创建 pending 状态的审批）、目标 trial 必须是 IS 且状态为 ok、审批唯一性由 `(run_id, gate, round)` 保证 | E_NOT_FOUND、E_CONFLICT（名称冲突） |
 
 - 输入：`{"type":"object","additionalProperties":false,"required":["items"],"properties":{"items":{"type":"array","minItems":1,"maxItems":5,"items":{"type":"object","additionalProperties":false,"required":["trial_id","name_suggestion","rationale"],"properties":{"trial_id":{"type":"integer"},"name_suggestion":{"type":"string","pattern":"^[a-z][a-z0-9_]{2,40}$"},"rationale":{"type":"string","maxLength":500}}}},"report_id":{"type":"string"}}}`
-- 输出：`{"approval_id":str,"status":"pending","factors":[{"factor_id":str,"name":str,"status":"candidate"}]}`
+- 输出：`{"approval_id":str,"status":"pending","factors":[{"factor_id":int,"name":str,"status":"candidate"}]}`
 - 一次调用只创建**一条** `approvals(kind=register)`，经 `ApprovalWriter.ensure_pending(run_id, gate="register", round)` 幂等创建，审批唯一性由 `(run_id, gate, round)` 保证：研究型 run 中由 gate_register 节点调用（round 固定为 0）；propose 重跑（spec v1.3.1）：该节点在 `interrupt` 恢复时会重跑，此时 propose 命中同一 `(run_id, gate, round)` 的已有审批就直接返回它，不再改动 factors（agents.md §5.1）。interactive run（MCP）的审批在调用本工具时由 services 调用 `ensure_pending` 创建，这是“只由 gate 节点创建”规则的唯一例外；每 propose 一次 round 加 1，所以 `approvals_gate_once (run_id, gate, round)` 不会冲突。如果快照是合成数据，审批的 payload 中会带 `is_synthetic=true`，审批中心显示红色横幅。输入的 `name_suggestion` 在审批 payload 的候选中记为 `suggested_name`（api.md §2.3），作为 `DecisionIn.names` 的默认值。
 - 命名：`name_suggestion` 的正则 `^[a-z][a-z0-9_]{2,40}$` 只约束 **DSL 因子**，不要求 `dsl_` 前缀，来源记录在 `kind` 字段（builtin/dsl）；builtin 因子（例如 `ep`、`bp`）在 registry 和数据库两层都豁免这条正则（spec v1.3 E）。
 - interactive run 的审批路径（spec v1.3 C3/C4）：没有 thread，decide 和 expire 都由 `services.approvals` 直接完成状态迁移，**不投递** `research.resume`；部分批准时，选中的条目由 services 登记为 approved，没有被选中的候选一律改为 `rejected`（`factor_events(register_rejected)`），释放 live hash；过期时全部候选改为 `rejected`（`register_expired`）。API 字段 `selected_candidate_keys` 对应数据库 `approval_items.selected`（boolean），两层表示都保留。
@@ -334,9 +346,9 @@ class InProcessGateway:
 
 | 工具 / wire 名 | 输入（均为 `additionalProperties:false`） | 输出 | 错误码 |
 |---|---|---|---|
-| `trade.state` / `trade_state` | `{"account":{"type":"string","default":"paper"}}` | `{"as_of":date,"nav":num,"cash":num,"gross":num,"n_positions":int,"positions":[{"symbol","qty","frozen_qty","weight","pnl"}](≤200),"kill_switch":{"active":bool,"reason":str\|null,"since":str\|null},"last_reconcile":{"date","status"}}` | E_NOT_FOUND |
-| `trade.orders` / `trade_orders` | `{"account":str,"date":{"type":"string","format":"date"},"status":{"enum":["new","partial","filled","cancelled","rejected","all"]},"limit":{"maximum":200}}` | `{"items":[{"order_id","symbol","side","qty","price","status","filled_qty","ts"}]}` | E_NOT_FOUND |
-| `monitor.alerts` / `monitor_alerts` | `{"status":{"enum":["open","acked","all"]},"level":{"enum":["P1","P2"]},"since":date,"limit":{"maximum":200}}` | `{"items":[{"alert_id","fingerprint","level","key","message","first_seen","last_seen","count","status"}]}` | — |
+| `trade.state` / `trade_state` | `{"account":{"type":"string","default":"paper-main"}}` | `{"as_of":date,"nav":num,"cash":num,"gross":num,"n_positions":int,"positions":[{"symbol","qty","frozen_qty","weight","pnl"}](≤200),"kill_switch":{"active":bool,"reason":str\|null,"since":str\|null},"last_reconcile":{"date","status"}}` | E_NOT_FOUND |
+| `trade.orders` / `trade_orders` | `{"account":{"type":"string","default":"paper-main"},"date":{"type":"string","format":"date"},"status":{"enum":["SUBMITTING","NOT_TRADED","PART_TRADED","ALL_TRADED","CANCELLED","REJECTED","all"]},"limit":{"maximum":200}}` | `{"items":[{"order_id","symbol","direction","volume","price","status","traded","ts"}]}`（与 `orders` 表 `oms_status` 6 态和字段一致） | E_NOT_FOUND |
+| `monitor.alerts` / `monitor_alerts` | `{"status":{"enum":["open","acked","all"]},"severity":{"enum":["P0","P1","P2","P3"]},"since":date,"limit":{"maximum":200}}` | `{"items":[{"alert_id","fingerprint","severity","title","detail","first_seen","last_seen","count","status"}]}`（与 `alerts` 表 `alert_severity` 及列一致） | — |
 | `monitor.factor_health` / `monitor_factor_health` | `{"factor":str,"recent":{"type":"integer","minimum":3,"maximum":24,"default":6}}` | `{"items":[{"factor","ic_long","ic_recent","pos_ratio_recent","status","psi","psi_status"}]}` | E_NOT_FOUND |
 | `report.verify_numbers` / `report_verify_numbers` | `{"text":{"maxLength":50000},"source":{"oneOf":[{"kind":"daily_report","id":str},{"kind":"run_report","id":str},{"kind":"text","text":str}]}}` | `{"ok":bool,"n_numbers":int,"issues":[{"token","reason"}]}` | E_NOT_FOUND |
 
@@ -372,7 +384,7 @@ class InProcessGateway:
 **G2 预算**
 
 - run 级：`UPDATE research_runs SET trials_used = trials_used + :n WHERE id = :run AND trials_used + :n <= max_trials RETURNING trials_used`。如果没有返回行，抛 `BudgetExceeded(E_BUDGET_TRIALS)`。
-- 项目每日上限：`configs/research.yaml: guards.daily_trial_cap`，默认 200，“一天”按 Asia/Shanghai 时区划分。用 `pg_advisory_xact_lock(hashtext('trial_cap:'||day))` 保证计数和写入是原子的，超出抛 `E_BUDGET_DAILY`。
+- 项目每日上限：`configs/research.yaml: guards.daily_trial_cap`，默认 200，“一天”按 Asia/Shanghai 时区划分（查询转为 UTC 半开区间）。`reserve()` 在独立短事务内用 `pg_advisory_xact_lock(hashtext('trial_cap:'||day))` 校验 `已写入 trials + 未过期 trial_reservations + n ≤ cap` 并写入 `trial_reservations(expires_at)`，不跨 30–120s 的计算持锁，也杜绝并发 TOCTOU；超出抛 `E_BUDGET_DAILY`。
 - API key 每日上限：默认 60（spec §12），超出抛 `E_BUDGET_KEY`。这是为了防止外部客户端靠频繁开新会话来绕过 run 级预算。
 - 预留和退还：只有在接触数据之前就失败（例如 DSL 非法），才调用 `release()`。只要接触了数据，就一律计入，即使后面出错也一样。
 - 〔增补〕审批之后的独立额度：`reserve(run_id, n, pool="post_gate")` 只能由 internal profile 调用，前提是 run 有一条已批准的 holdout 审批，且 n 不超过 `3 × len(selected)`。这个额度不受 `max_trials` 约束，但同样计入项目日上限，产生的 trial 也同样写入 ledger。设计它是为了保证“探索阶段把预算用完”之后，审批通过的 holdout 和回测仍然能做完。
@@ -398,15 +410,15 @@ class InProcessGateway:
 `redact(result, ctx)` 在返回之前统一执行，规则如下：
 
 1. 删除 `DENY_KEYS` 中的字段，包括 `holdout_*`、`ho_*` 和 `window == "HOLDOUT"` 的记录。
-2. research profile：字符串中的日期，包括 `YYYY-MM-DD`、`YYYYMMDD`、`YYYY年M月` 这几种写法，替换为 `[date]`；股票代码 `\b[036]\d{5}(\.(SH|SZ|BJ))?\b` 替换为 `[code]`。
-3. 所有 profile：落在 HOLDOUT 区间内的日期一律替换。
+2. research profile：字符串中的日期，包括 `YYYY-MM-DD`、`YYYYMMDD`、`YYYY年M月` 这几种写法，替换为 `[date]`；股票代码 `\b([036]\d{5}|(43|83|87|92)\d{4})(\.(SH|SZ|BJ|SSE|SZSE|BSE))?\b`（覆盖沪深主板、创业板、科创板与北交所）替换为 `[code]`。
+3. research 与 internal profile（以及任何指向 HOLDOUT 研究结果的字段）：落在 HOLDOUT 区间内的日期一律替换；Ops profile 的 FORWARD/运维日期不受此条限制（见 §3.2）。
 4. 发生替换时，`meta.redactions` 记录替换次数。
-5. 如果结构化字段（不是自由文本）被命中，说明程序有 bug：测试环境直接抛 `E_REDACTION` 让测试失败，生产环境替换之后记一条 `guardrail{severity:block}`。
+5. 如果结构化字段（不包括声明为自由文本的字段，如 `known_biases`、`note`）被命中，说明程序有 bug：测试环境直接抛 `E_REDACTION` 让测试失败，生产环境替换之后记一条 `guardrail{severity:block}`。
 
 **G6 资源限制**
 
 - 超时：`factor.evaluate` 30 秒，`backtest.run` 120 秒，其他工具 10 秒。
-- DSL 求值在 `ProcessPoolExecutor` 中执行，每个子进程设 `RLIMIT_AS = 2 GiB`，超出返回 `E_RESOURCE_LIMIT`。
+- DSL 求值在 `ProcessPoolExecutor` 中执行：Linux 设 `RLIMIT_AS = 6 GiB` 配合 `MALLOC_ARENA_MAX=2` 并监控子进程 RSS ≤ 2 GiB（避免 OpenBLAS/DuckDB/PyArrow 虚拟地址预留触发误杀）；macOS 因 `RLIMIT_AS` 受限，改用 RSS 监控兜底，超出返回 `E_RESOURCE_LIMIT`。
 - 列表输出最多 `max_items` 条（默认 100），超出部分截断，并设 `meta.truncated`。
 - 文本字段最长 32 KB。
 - DSL 本身的限制：表达式最长 400 个字符，节点数不超过 60，深度不超过 10，窗口不超过 250（沿用 qtc 的 `factor_dsl`）。
@@ -415,7 +427,7 @@ class InProcessGateway:
 ### 4.2 GuardrailError 层级
 
 ```python
-class GuardrailError(RuntimeError):            # 沿用 qtc 09 的名字
+class GuardrailError(AlphaPilotError):         # 根定义见 core/errors.py；CLI 退出码 5
     code: str; severity: Literal["block", "warn"] = "block"; details: dict
 class BudgetExceeded(GuardrailError): ...      # E_BUDGET_TRIALS / E_BUDGET_DAILY / E_BUDGET_KEY / E_BUDGET_LLM
 class HoldoutViolation(GuardrailError): ...    # E_HOLDOUT_*
@@ -552,7 +564,8 @@ sequenceDiagram
 - interactive run 不启动 Research Graph，也没有 thread。它的 `evidence_level` 计算中，模型的截止日按**未知**处理（agents.md §7）。
 - 外部 Agent **看不到 holdout，也无法审批**：internal 工具根本没有注册；`registry_propose` 只会生成 pending 状态的审批（每次 propose round 加 1）。这些审批由人在审批中心 decide，或由 scheduler expire，两种情况都由 `services.approvals` 直接完成状态迁移，**不投递 resume**（见 §3.1 `registry.propose`）。
 - 取消 interactive run 同样走 `services.runs.cancel()`（spec v1.3.1）：名下 pending 的 register 审批置为 `expired`，`decided_by=system:cancel`、`reason=run_cancelled`，其中的候选改为 `rejected`（事件沿用 `register_expired`），不投递 resume。会话结束（run 变为 completed）不处理已有的 pending 审批，它们照常等待人工 decide 或到期 expire。
-- 运维人员可以在 Web 的 Runs 页面中看到这些 interactive run，包括每一次工具调用产生的 `tool` 事件。
+- 运维人员可以在 Web 的 Runs 页面中看到这些 interactive run，包括每一次工具调用产生的 `tool` 事件。创建 interactive run 时默认 `goal = f"MCP interactive session ({actor})"`（满足 `length(goal) BETWEEN 4 AND 500`）；若 MCP 进程异常崩溃未正常关闭会话，scheduler 的 reaper 扫描超过 2 小时无事件的 `running` 状态 interactive run 并自动置为 `completed`。
+- MCP 服务启动或鉴权时强制拒绝带 `holdout:read` scope 的 API key（`E_PROFILE_FORBIDDEN` / 403），防止越权（spec §5.7）。
 
 ---
 

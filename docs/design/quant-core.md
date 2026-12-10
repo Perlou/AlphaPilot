@@ -1,7 +1,7 @@
 # 内核层详细设计（data / quant / trading / pipeline）与 qtc 迁移方案
 
 > 状态：**草案，待评审** · 对应 spec：§5.2（内核层）、§5.1（目录）、§7（离线、性能）、§8.6–8.7（合成数据、偏差披露）、§9（unit / golden）、§10 M1/M6/M7
-> 最后更新：2026-11-08（已对齐 spec v1.3.1）
+> 最后更新：2026-12-10（已对齐 spec v1.3.2）
 > 上游：`docs/superpowers/specs/2026-11-08-alphapilot-design.md`（冲突时以 spec 为准）。相关：ADR-0003、ADR-0006、`testing-and-evals.md` §4（golden）、`tools-and-mcp.md` §2.2（TrialLedger）、`agents.md` §1.2（SampleSplit）。
 > 标注约定：**〔核实〕** = 已在 qtc 源码中逐行确认；**〔待 M1 核实〕** = 设计推断，迁移时需要再确认；**⊕** = spec 未写、本文增补。
 
@@ -32,41 +32,39 @@ src/alphapilot/
 │  ├─ universe.py                                                     ← factor_data._select_universe、SECTORS
 │  └─ importers/qtc.py ⊕                                              ← ap data import-qtc
 ├─ quant/
-│  ├─ contracts.py                                                    ← mini_quant/contracts.py
+│  ├─ contracts.py                                                    ← mini_quant/contracts.py（含 FactorPanelLike / PanelDataSource Protocol，保持 quant 零依赖 data）
 │  ├─ config.py                                                       ← mini_quant/config.py（StrategyConfig、load_config）
 │  ├─ rules/    board · costs · limits · tradability                  ← bt_core 交易规则与成本、factor_tools 可交易性、mini_quant/rules.py
-│  ├─ dsl/      grammar · evaluate · lookahead · canonical ⊕ · fields · compile ⊕   ← phase-10 factor_dsl.py、ai_tools.daily_fields
+│  ├─ dsl/      grammar · evaluate · lookahead · canonical · fields · compile   ← phase-10 factor_dsl.py、ai_tools.daily_fields
 │  ├─ stats/    ic · performance · multiple                           ← factor_tools、bt_core、ai_tools、portfolio_utils
 │  ├─ factors/  registry · builtin · pit · preprocess · diagnostics · engine   ← mini_quant/factors、factor_tools
 │  ├─ models/   zoo · gbdt · rolling                                  ← mini_quant/models、phase-9 ml_tools.make_regressor
 │  ├─ portfolio/ construct · orders · optimize                        ← mini_quant/portfolio、portfolio_utils
 │  ├─ backtest/ monthly · vectorized · factor_bt ⊕ · capacity · metrics ← mini_quant/backtest、bt_core
-│  └─ research/ splits ⊕ · timing · context · study · trial_log       ← mini_quant/research.py、ai_tools、factor_tools 时间口径
+│  └─ research/ splits · timing · context · study · trial_log         ← mini_quant/research.py、ai_tools、factor_tools 时间口径
 ├─ trading/
-│  ├─ models.py · contracts.py ⊕（spec 目录未列）                    ← mini_trader/models.py、contracts.py
+│  ├─ models.py · contracts.py                                        ← mini_trader/models.py、contracts.py
 │  ├─ engine · events · gateway · oms · positions · risk · persistence · recovery · sessions · monitor
-│  ├─ system.py ⊕                                                     ← mini_trader/system.py
-│  └─ gateways/ mock_exchange ⊕ · paper · vnpy_bridge（M7，可选 extra）
+│  ├─ system.py                                                       ← mini_trader/system.py
+│  └─ gateways/ mock_exchange · paper · vnpy_bridge（M7，可选 extra）
 └─ pipeline/    contracts · daily · executor · health · strategy_version  ← mini_quant/pipeline.py、execution/、monitor/
 ```
 
 ```mermaid
 flowchart BT
-  rules[quant.rules<br/>叶子模块]
+  contracts[quant.contracts<br/>FactorPanelLike 等 Protocol]
+  rules[quant.rules<br/>叶子模块] --> contracts
   data[data] --> rules
+  data --> contracts
   stats[quant.stats]
-  dsl[quant.dsl] --> stats
-  dsl --> factors
-  factors[quant.factors] --> data
-  factors --> rules
-  factors --> stats
+  dsl[quant.dsl] --> stats & factors & contracts
+  factors[quant.factors] --> rules & stats & contracts
   models[quant.models]
-  portfolio[quant.portfolio] --> rules
-  backtest[quant.backtest] --> portfolio
-  backtest --> stats
-  research[quant.research] --> factors & models & backtest & dsl
+  portfolio[quant.portfolio] --> rules & contracts
+  backtest[quant.backtest] --> portfolio & stats
+  research[quant.research] --> factors & models & backtest & dsl & contracts
   trading[trading] --> rules
-  pipeline[pipeline] --> research & trading
+  pipeline[pipeline] --> research & data & trading
 ```
 
 ---
@@ -137,7 +135,7 @@ source_modules = alphapilot.quant.factors
 forbidden_modules = alphapilot.quant.dsl
 ```
 
-`quant.rules.tradability` 依赖 `data.panel.FactorPanel` 的结构，为了维持 rules 为叶子，它只依赖 `FactorPanelLike` Protocol（定义在 `quant.rules.tradability` 内），不 import `data`。
+`quant` **不得 import `alphapilot.data`**（与 `architecture.md` §5.2 的 L0 分层契约一致：`data` 位于 `quant` 之上）。`quant.rules.tradability`、`quant.dsl.fields`、`quant.factors`、`quant.research` 统一只依赖定义在 `quant.contracts` 内的 `FactorPanelLike` / `DataSource` Protocol；具体实现 `FactorPanel` / `PanelDataSource` 在 `data.panel` 中定义，由上层（`pipeline`、`tools`、`cli`）注入。
 
 ---
 
@@ -287,30 +285,30 @@ data/lake/
 4. **qtc 导入**：qtc 缓存本来就是 per-symbol 文件，导入时按年切分即可。
 5. **后复权因子的性质**：Sina hfq 因子以上市日为锚，新的除权事件只追加新阶梯、不改历史值，所以 `adj_factor/{symbol}.parquet` 很小且几乎只追加。
 
-**Parquet schema**（pyarrow；列顺序固定；`date` 为 `date32`，不含时区）
+**Parquet schema**（pyarrow；列顺序固定；`trade_date` 为 `date32`，不含时区，与 `architecture.md` §7.5 一致；CAS 对象内自带字典编码的 `symbol` 列，确保快照按 `objects/` 哈希路径读取时完全自描述）
 
 | 数据集 | 列 |
 |---|---|
-| daily | `date: date32, open: float64, high: float64, low: float64, close: float64, volume: float64(股), amount: float64(元), source: dictionary<string>` |
-| adj_factor | `date: date32（除权除息日）, adj_factor: float64` |
+| daily | `symbol: dictionary<string>, trade_date: date32, open: float64, high: float64, low: float64, close: float64, volume: float64(股), amount: float64(元), source: dictionary<string>` |
+| adj_factor | `symbol: dictionary<string>, trade_date: date32（除权除息日）, adj_factor: float64` |
 | index / etf | 同 daily（新浪 ETF/指数接口无 amount 时为 null） |
 | universe | `symbol: string, name: string, sector: string, industry: string, index: string, board: string, weight: float64?, as_of: date32` |
 | instruments | `symbol, name, board, list_date, delist_date, sector, industry, is_st_now: bool` |
-| shares | `date: date32, total_shares: float64, float_shares: float64` |
+| shares | `symbol: dictionary<string>, trade_date: date32, total_shares: float64, float_shares: float64` |
 | fin | `symbol, end_date, ann_date, ann_source('实际披露'|'截止日补齐'), latest_ann_date, net_profit, revenue, eps, bvps, roe` |
-| trade_calendar | `date: date32` |
+| trade_calendar | `trade_date: date32` |
 
-**DuckDB 视图**（`Lake.duckdb(snapshot)` 创建，只读连接；快照模式下从清单的对象路径读取）
+**DuckDB 视图**（`Lake.duckdb(snapshot)` 创建，只读连接；快照模式下从清单的 `objects/` 路径读取，直接读文件内 `symbol` 列，不依赖路径解析）
 
 ```sql
 CREATE VIEW daily AS
-  SELECT * FROM read_parquet($daily_files, filename = true, union_by_name = true);   -- symbol 从路径解析
-CREATE VIEW adj_factor AS SELECT * FROM read_parquet($adj_files, filename = true);
-CREATE VIEW daily_adj AS                         -- 等比后复权：ASOF JOIN 取 ≤ date 的最近因子
+  SELECT * FROM read_parquet($daily_files, union_by_name = true);
+CREATE VIEW adj_factor AS SELECT * FROM read_parquet($adj_files);
+CREATE VIEW daily_adj AS                         -- 等比后复权：ASOF JOIN 取 ≤ trade_date 的最近因子
   SELECT d.*, coalesce(f.adj_factor, 1.0) AS adj_factor,
          d.close * coalesce(f.adj_factor, 1.0) AS adj_close,
          d.open  * coalesce(f.adj_factor, 1.0) AS adj_open
-  FROM daily d ASOF LEFT JOIN adj_factor f ON d.symbol = f.symbol AND d.date >= f.date;
+  FROM daily d ASOF LEFT JOIN adj_factor f ON d.symbol = f.symbol AND d.trade_date >= f.trade_date;
 CREATE VIEW calendar AS SELECT * FROM read_parquet($calendar_file);
 CREATE VIEW universe AS SELECT * FROM read_parquet($universe_file);
 ```
@@ -330,7 +328,7 @@ class Lake:
     def gc(self, keep: Iterable["SnapshotManifest"]) -> int: ...           # 删除不被任何保留快照引用的对象
 ```
 
-`upsert` 沿用 phase-01 `storage.upsert`（`drop_duplicates(keep="last")`），增量更新回看 `lookback_days=7`（覆盖数据源对近期数据的修正）。
+`upsert` 沿用 phase-01 `storage.upsert`（`drop_duplicates(keep="last")`），增量更新回看 `lookback_days=7`（覆盖数据源对近期数据的修正）。`HEAD.json` 在一次 `data.update` 批次结束时整体原子替换（写临时文件后 `os.replace`），避免逐股频繁写盘；`Lake.gc()` 始终保留当前 `HEAD.json` 引用的对象，并附带保护宽限期（如最近 1 小时内写入的 `objects/` 不删），防止与进行中的 `data.update` 竞争。
 
 ### 4.5 `data.panel`
 
@@ -572,12 +570,12 @@ def lookahead_test(expr_or_fn: str | Callable[[Mapping[str, pd.DataFrame]], pd.D
 def lookahead_scan(expr: str, data: Mapping[str, pd.DataFrame], cuts: Sequence[pd.Timestamp], n_check: int = 20) -> LookaheadResult: ...  ⊕
 def factor_ic(expr: str, data: Mapping[str, pd.DataFrame], dates: pd.DatetimeIndex, fwd: pd.DataFrame,
               mask: pd.DataFrame | None = None, min_obs: int = 20) -> pd.Series: ...
-# dsl/fields.py（← ai_tools.daily_fields，全部为复权口径，R3）
-def daily_fields(panel: FactorPanel) -> dict[str, pd.DataFrame]: ...
+# dsl/fields.py（← ai_tools.daily_fields，全部为复权口径，R3；依赖 quant.contracts.FactorPanelLike，不 import data）
+def daily_fields(panel: FactorPanelLike) -> dict[str, pd.DataFrame]: ...
 ```
 
 迁移改动：
-- `ExprInfo.fields/funcs` 由 `set` 改为 `frozenset`（可哈希、可放入 frozen dataclass）。
+- `ExprInfo.fields/funcs` 由 `set` 改为 `frozenset`（可哈希、可放入 frozen dataclass）；`ExprInfo.lookback` 定义为**递归累加窗口深度**（例如 `ts_mean(ts_std(ret, 20), 60)` 的 `lookback = 80`，二元算子取 `max(left, right)`）。
 - `strict_inf`（K10）：qtc 只在**最终结果**把 ±inf 换成 NaN，中间的 `x/0` 产生的 inf 会被 `rank` 当作最大值参与排序〔核实〕。AlphaPilot 默认在每个 `/` 节点后替换 inf；`strict_inf=False` 复现 qtc 行为，golden 用例用 `False`（divergence `dsl.inner_inf`）。
 - `lookahead_scan` ⊕：在 IS 区间内取 3 个切点（1/3、2/3、末尾）各做一次 `lookahead_test`，全部通过才算 `lookahead_ok`。qtc 只测一个切点、最后 20 天。`factor.evaluate` 使用 scan。
 - `factor_ic` 改为包内 import `quant.stats.ic.rank_ic_series`。
@@ -605,11 +603,11 @@ def canonical_hash(expr: str) -> str: ...          # canonical_form(expr).hash
 
 | # | 规则 | 例子 |
 |---|---|---|
-| C1 | 常量折叠：纯常数子树直接求值；整数与浮点统一为 float，序列化用 `repr(float(v))` | `2*3*close` → `6.0*close` |
-| C2 | 减法改写为加负：`a - b` → `add(a, neg(b))`；`neg(neg(x))` → `x`；`neg(const c)` → `const -c` | `close - open` ≡ `-open + close` |
+| C1 | 常量折叠：纯常数子树直接求值；整数与浮点统一为 float，`-0.0` 归为 `0.0`，序列化用 `repr(float(v))` | `2*3*close` → `6.0*close` |
+| C2 | 减法改写为加负：`a - b` → `add(a, neg(b))`；`neg(neg(x))` → `x`；`neg(const c)` → `const (-c or 0.0)` | `close - open` ≡ `-open + close` |
 | C3 | 加法、乘法**展平并排序**（交换律、结合律）：n 元 `add`/`mul`，操作数按其 sexpr 字典序排序；常数项合并到一个 | `(a + b) + c` ≡ `c + (b + a)` |
-| C4 | 乘法中的负号提到外层：`mul(neg(a), b)` → `neg(mul(a, b))` | |
-| C5 | 单位元：`add(x, 0)` → `x`；`mul(x, 1)` → `x`；`x / 1` → `x`。**不做** `x*0 → 0`（NaN×0=NaN） | |
+| C4 | 乘除法中的负号提到外层：`mul(neg(a), b)` → `neg(mul(a, b))`；`div(neg(a), b)` 与 `div(a, neg(b))` → `neg(div(a, b))` | `-a / b` ≡ `-(a / b)` |
+| C5 | 单位元与常数除法：`add(x, 0)` → `x`；`mul(x, 1)` → `x`；`div(x, const c)`（`c != 0`）→ `mul(const(1/c), x)`（含 `x / 1 → x`）。**不做** `x*0 → 0`（NaN×0=NaN） | `x / 2` ≡ `0.5 * x` |
 | C6 | `delta(x, n)` → `add(x, neg(delay(x, n)))`；`delay(delay(x,a),b)` → `delay(x, a+b)`（a+b ≤ 250） | `close - delay(close,5)` ≡ `delta(close,5)` |
 | C7 | `corr(x, y, n)` 对称：按 sexpr 排序 x、y | |
 | C8 | 幂等：`abs(abs(x))`→`abs(x)`；`abs(neg(x))`→`abs(x)`；`sign(neg(x))`→`neg(sign(x))`；`rank(rank(x))`→`rank(x)` | |
@@ -691,8 +689,16 @@ def deflated_sharpe(sr: float, n_obs: int, n_trials: int, sr_std: float, skew: f
 def deflated_sharpe_from_returns(ret: ArrayLike, trial_srs: ArrayLike, n_trials: int | None = None) -> float: ...
 @dataclass(frozen=True)
 class Correction: n: int; watermark: int; sr_std: float; p_holm: dict[int, float]; q_bh: dict[int, float]; dsr: dict[int, float]
-def correct(targets: Sequence[int], ledger_p: Mapping[int, float], ledger_sr: Mapping[int, float],
-            n_obs: Mapping[int, int], *, watermark: int) -> Correction: ...      ⊕ 供 stats.correct 工具使用
+def correct(
+    targets: Sequence[int],
+    ledger_p: Mapping[int, float],
+    ledger_sr: Mapping[int, float],
+    n_obs: Mapping[int, int],
+    *,
+    watermark: int,
+    skew: Mapping[int, float] | None = None,
+    kurt: Mapping[int, float] | None = None,
+) -> Correction: ...      # 供 stats.correct 工具使用：ledger_sr 仅含 status='ok' 的 factor.evaluate；样本数 < 2 或 sr_std ≤ 0/NaN 时 expected_max_sr = 0.0
 ```
 
 迁移改动（K5、K6）〔核实〕：
@@ -1041,7 +1047,7 @@ def run_daily(sv: StrategyVersionSpec, *, mode: Literal["forward", "replay"], tr
 def replay(sv: StrategyVersionSpec, start: date, end: date, ...) -> Iterator[DailyOutcome]: ...
 ```
 
-spec §5.2 的"数据 → 因子 → 模型 → 组合 → 订单 → 执行"中，qtc `DailyPipeline` 只到"订单"（5 步）〔核实〕，"执行"由 `MiniTraderExecutor` 在流水线外完成。AlphaPilot 保持 `DailyPipeline` 5 步不变（golden），`run_daily` 组装第 6 步执行 + 对账：
+spec §5.2 的"数据 → 因子 → 模型 → 组合 → 订单 → 执行"中，qtc `DailyPipeline` 只到"订单"（5 步）〔核实〕，"执行"由 `MiniTraderExecutor` 在流水线外完成。AlphaPilot 保持 `DailyPipeline` 5 步不变（用于 golden 兼容），在 `pipeline/contracts.py` 定义 `PipelineStore` Protocol（步骤状态持久化与重入读取，M1/测试用 `InMemoryPipelineStore`，M4 注入 Postgres 实现），由 `run_daily()` 组装第 6 步执行 + 第 7 步对账并写入 `PipelineStore`：
 
 ```mermaid
 flowchart LR
@@ -1134,8 +1140,7 @@ flowchart LR
 | `mini_quant/monitor/markdown.py` | `core.markdown`（`write_markdown` 不再写死 OUT_DIR） | 重构 |
 | `mini_quant/pipeline.py` | `pipeline.daily` | 原样（K7） |
 | `mini_quant/research.py` | `quant.research.context/study/trial_log` | 原样（英文指标名） |
-| phase-14 `tests/test_factor_registry.py`、`test_orders.py`、`test_pipeline.py` | `tests/unit/quant/…`、`tests/unit/pipeline/…` | 原样（33 个函数，pytest 收集 36 个用例） |
-| phase-14 `tests/test_interview.py` | — | 不迁移（测的是 07 课面试题） |
+| phase-14 `tests/test_factor_registry.py`、`test_orders.py`、`test_pipeline.py`、`test_interview.py`（部分） | `tests/unit/quant/…`、`tests/unit/pipeline/…` | 迁移 36 个函数（43 个用例）；`test_interview.py` 仅迁移 3 个量化行为测试函数（7 个用例），不迁移 4 个面试题函数（见 `testing-and-evals.md` §3） |
 | `mini_trader/*` | `trading/*`（见 §13） | 原样 + T1–T10 |
 | phase-13 `tests/*` | `tests/unit/trading/*` | 原样 |
 | `projects/phase-01-market-data-pipeline/fetcher.py` | `data.sources`（`Fetcher` Protocol、`retry`、`AkshareFetcher._throttle`、`SyntheticFetcher` 的"固定全长序列再截取"技巧） | 重构 |
@@ -1248,7 +1253,7 @@ M7 风险与待核实项：vnpy_paperaccount 是 App（拦截 MainEngine 的下�
 
 ## 19. 性能
 
-spec §7：约 300 只 × 5 年日频，单次 IS 因子评估 ≤ 2 秒。预算拆分（M2 实测，**待 M2 核实**）：DSL 求值 ≤ 0.6 s（宽表 rolling 向量化）；`lookahead_scan` 3 次重算 ≤ 0.9 s（可只截取 `cut + lookback` 窗口重算以减半）；Rank IC + coverage + 与生产因子相关 ≤ 0.3 s。措施：`daily_fields` 按 `snapshot_id` 缓存；DSL 子表达式按规范化子树哈希做进程内 LRU（同一 run 的变体共享 `ts_std(ret,20)` 等子树）；`preprocess` 的逐截面 `lstsq` 只在 pipeline/backtest 路径使用，`factor.evaluate` 不做中性化（与 09 课一致：只用可交易掩码 + Rank IC）。
+spec §7：约 300 只 × 5 年日频，单次 IS 因子评估 ≤ 2 秒。预算拆分（M2 实测，**待 M2 核实**）：DSL 求值 ≤ 0.6 s（宽表 rolling 向量化）；`lookahead_scan` 3 次重算 ≤ 0.9 s（可只截取 `[cut - lookback - n_check : cut]` 窗口重算以减半，绝不越过 `cut`）；Rank IC + coverage + 与生产因子相关 ≤ 0.3 s。措施：`daily_fields` 按 `snapshot_id` 缓存；DSL 子表达式按规范化子树哈希做进程内 LRU（同一 run 的变体共享 `ts_std(ret,20)` 等子树）；`preprocess` 的逐截面 `lstsq` 只在 pipeline/backtest 路径使用，`factor.evaluate` 不做中性化（与 09 课一致：只用可交易掩码 + Rank IC）。
 
 ## 20. 待定问题
 

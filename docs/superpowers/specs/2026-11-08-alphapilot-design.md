@@ -1,6 +1,7 @@
 # AlphaPilot 设计规格书（Design Spec）
 
-> 状态：**已批准方向，待评审细节** · 版本 v1.3.1 · 日期 2026-11-08
+> 状态：**已批准方向，待评审细节** · 版本 v1.3.2 · 日期 2026-12-10
+> v1.3.2：全面文档交叉审查纠偏——消除 `quant`↔`data` 依赖环、DuckDB CAS `symbol` 列、Postgres 非 IMMUTABLE 表达式索引、LangGraph 1.x `aget_state().interrupts`、全链路 async Worker/LLMRouter、LLM 协议 400 修复、`backtest.run` 幂等键补参数、SSE 先订阅后补查、前端 401/204 与 nginx 安全头、并回填剩余 `⊕` 扩展项，见 §13。
 > v1.3.1：处理 v1.3 对齐时发现的遗留问题（interactive 审批创建例外、HOLDOUT 回测前置校验、thread_id 可空、取消时的 decided_by、本地身份默认解析、错误码命名），见 §13。
 > v1.3：处理第二轮评审（回放与相关性脱敏、窗口与幂等键、审批链路、CLI 参数、因子命名、本地身份），见 §13。
 > v1.2：处理 spec 评审提出的 8 个阻断问题（信任边界、受控泄漏、审批契约、事件 schema、trial 身份、命名统一、本地身份），见 §13。
@@ -124,9 +125,9 @@ AlphaPilot/
 ├─ pyproject.toml  uv.lock  Makefile  .env.example  README.md  ROADMAP.md  CLAUDE.md
 ├─ src/alphapilot/
 │  ├─ core/      settings · logging · errors · clock · ids · manifest · events（agent_events 的 payload schema，唯一来源）
-│  ├─ data/      sources/ · adjust · lake · panel · quality · snapshot · universe
-│  ├─ quant/     rules · dsl/ · stats/ · factors/ · models/ · portfolio/ · backtest/ · research/
-│  ├─ trading/   models · contracts · engine · events · gateway · oms · positions · risk · persistence · recovery · sessions · monitor · system · mock_exchange · gateways/
+│  ├─ data/      sources/ · adjust · lake · panel · quality · snapshot · universe · importers/
+│  ├─ quant/     contracts · config · rules/ · dsl/ · stats/ · factors/ · models/ · portfolio/ · backtest/ · research/
+│  ├─ trading/   models · contracts · engine · events · gateway · oms · positions · risk · persistence · recovery · sessions · monitor · system · gateways/（mock_exchange · paper · vnpy_bridge）
 │  ├─ pipeline/  daily · executor · health · strategy_version
 │  ├─ services/  approvals · runs · factors · killswitch（应用服务：跨表事务、幂等、审计、self_approved 判定）
 │  ├─ tools/     context · research · registry · trade · monitor · guards
@@ -150,7 +151,8 @@ AlphaPilot/
 - **data**：
   - 数据源依次是本地缓存、东财、新浪，最后回退到合成数据；合成数据通过 `attrs["synthetic"]` 标记。
   - 股票收益**只用 Sina 等比复权因子**。东财的 qfq/hfq 是加减法复权，除息日收益会失真。
-  - 数据湖布局：`data/lake/{daily,adj_factor,index,universe,meta}/`，Parquet **按 symbol 分目录、目录内按年分片**，文件按内容寻址，保证快照不可变；DuckDB 建视图（详见 quant-core.md）。
+  - 数据湖布局：`data/lake/{daily,adj_factor,index,etf,universe,meta}/`，Parquet **按 symbol 分目录、目录内按年分片**，文件内自带字典编码的 `symbol` 列与 `trade_date` 列，按内容寻址（CAS）保证快照不可变；DuckDB 直接从列建视图（详见 quant-core.md）。
+  - `quant` 零依赖 `data`：`FactorPanelLike` 等 Protocol 定义在 `quant/contracts.py`，由 `data/panel.py` 实现，确保严格满足 L0 分层与 R1 纯内核契约。
   - `snapshot.create()` 计算内容哈希并写入 `data_snapshots` 表。
   - 股票池：M1 沿用课程面板（132 只，数据覆盖 2018-01 至 2025-02-28；qtc 09 课的切分是 IS 2019-07 至 2022-12，HOLDOUT 2023-01 至 2025-02-14）；M6 扩到沪深 300 当前成分股，数据刷新到最新交易日，并在 `known_biases` 中注明幸存者偏差。
 - **quant**：
@@ -192,7 +194,7 @@ AlphaPilot/
 
 **Ops profile 工具**：`trade.state`、`trade.orders`、`monitor.alerts`、`monitor.factor_health`、`report.verify_numbers`。
 
-**仅限图内部使用的工具**：`holdout.evaluate`（必须带已批准的 approval_id）、`registry.register`（审批通过后由 handler 调用）。
+**仅限图内部使用的工具**：`holdout.evaluate`（必须带已批准的 approval_id）、`backtest.run(window=HOLDOUT)`、`registry.register`（审批通过后由 handler 调用）、`ops.propose`（Monitor Graph 创建待审 `ops_action`，按指纹去重）。
 
 **护栏（`tools/guards.py`）**，违反时抛 `GuardrailError`，同时写 `agent_events` 和审计日志：
 
@@ -377,40 +379,41 @@ START → collect → diagnose → propose → report → faithfulness ─(fail 
 | `research_runs` | 状态有 queued、running、awaiting_approval、completed、failed、cancelled；kind 为 `research` 或 `interactive`（外部 MCP 会话）；记录 created_by、thread_id（research 时等于 run id，interactive 时为 NULL）、snapshot_id、预算、花费、cancel_requested、outcome |
 | `hypotheses` | run_id、statement、rationale、family、model |
 | `hypothesis_trials` | 假设与 trial 的多对多关系，只能追加；复用已有 trial 时也写一行（`reused=true`）；`trials.hypothesis_id` 只记首次触发者 |
-| `trials` | **只能追加**（trigger 禁止 UPDATE 和 DELETE）；记录 window（`IS | HOLDOUT | RESERVED`；RESERVED = (holdout_end, split.data_end]；FORWARD 不写入 trials 表）、run_id（只在 `tool ∈ {cli_backtest, paper_replay}` 时可为空）、range_start/range_end、expr、canonical_hash、各项指标、lookahead_ok、snapshot_id、**split_id、horizon、sample_every**、evidence_level。IS 指标复用（查重）的键是 `(canonical_hash, snapshot_id, split_id, horizon, sample_every)`。研究默认 `horizon=5`、`sample_every=5` 个交易日；生产调仓频率在 `strategy.yaml` 中单独配置（默认月度）。**`idempotency_key` 唯一**：worker 崩溃后重跑节点不会重复写入 trial，避免全局 N 虚增。key 格式只认这一份：evaluate 为 `run:{run_id}:eval:{hash}:{split_id}:{horizon}:{sample_every}`，backtest 为 `run:{run_id}:bt:{hash}:{window}`，holdout 为 `run:{run_id}:ho:{hash}`，CLI 封存回测为 `cli:{user_id}:{config_hash}:{from}:{to}`，封存回放为 `replay:{user_id}:{strategy_version}:{from}:{to}`。**同一个 key 重复执行时直接复用**原有记录，不新建 trial |
+| `trials` | **只能追加**（trigger 禁止 UPDATE 和 DELETE）；记录 window（`IS | HOLDOUT | RESERVED`；RESERVED = (holdout_end, split.data_end]；FORWARD 不写入 trials 表）、run_id（只在 `tool ∈ {cli_backtest, paper_replay}` 时可为空）、range_start/range_end、expr、canonical_hash、各项指标、lookahead_ok、snapshot_id、**split_id、horizon、sample_every**、evidence_level。IS 指标复用（查重）的键是 `(canonical_hash, snapshot_id, split_id, horizon, sample_every)`（仅限 `factor.evaluate`）。研究默认 `horizon=5`、`sample_every=5` 个交易日；生产调仓频率在 `strategy.yaml` 中单独配置（默认月度）。**`idempotency_key` 唯一**：worker 崩溃后重跑节点不会重复写入 trial，避免全局 N 虚增。key 格式只认这一份：evaluate 为 `run:{run_id}:eval:{hash}:{split_id}:{horizon}:{sample_every}`，backtest 为 `run:{run_id}:bt:{hash}:{window}:{method}:{top_n}:{n_quantiles}`，holdout 为 `run:{run_id}:ho:{hash}`，CLI 封存回测为 `cli:{user_id}:{config_hash}:{from}:{to}`，封存回放为 `replay:{user_id}:{strategy_version}:{from}:{to}`。**同一个 key 重复执行时直接复用**原有记录，不新建 trial；另设 `trial_reservations`（带 `expires_at`）防止并发超限或长事务持锁 |
+| `splits` / `research_reports` | 样本切分版本表（`split_id`、IS/embargo/HOLDOUT/`data_end`）；研究报告正文与 faithfulness 结果 |
 | `factors` / `factor_events` | 生命周期状态机加迁移历史（含 `rejected` 终态；live hash 唯一索引不包括 rejected 和 retired）；origin_trial_id 指向来源 trial |
-| `approvals` | kind、subject、payload、status（pending、approved、rejected、expired）、requested_by、decided_by、reason（必填）、self_approved、expires_at、**version**（乐观锁，配合 If-Match） |
-| `strategy_versions` | 因子集合、配置 YAML、effective_from、approval_id；不可变 |
+| `approvals` / `approval_items` | kind、subject、payload、status（pending、approved、rejected、expired）、round、requested_by、decided_by、decided_at、reason（必填）、self_approved、expires_at（NOT NULL）、**version**（乐观锁，配合 If-Match）；`approval_items` 记录逐候选的 `hard_fail` 与 `selected` |
+| `strategy_versions` | 因子集合、配置 YAML、effective_from（默认下一交易日）、approval_id；不可变 |
 | `backtests` | 配置、指标、NAV 的 Parquet 路径、manifest |
-| `data_snapshots` | 内容哈希、日期范围、is_synthetic、known_biases |
+| `data_snapshots` | 内容哈希（`sha256`）、日期范围、is_synthetic、known_biases |
 | `agent_events` | 自增 id、run_id、node、type（node_start、node_end、llm、tool、interrupt、guardrail、error）、payload。**每种事件 payload 的 schema 只有一个来源：`alphapilot/core/events.py`**（Pydantic），字段以 agents.md §0.3 为准；API、SSE 和前端类型都从它生成；既是 trace，也是 SSE 的数据源。SSE 中的 `status`、`heartbeat` 是**不入库的瞬时事件**，不带 id，断线重连时用状态快照补齐 |
-| `llm_calls` / `llm_cache` | 计费记录和缓存 |
-| `jobs` | kind、payload、status（`queued | running | succeeded | dead | cancelled`；重试期间保持 queued，达到上限后转为 dead，人工可以重试 dead 的 job）、run_after、attempts、unique_key、locked_by、heartbeat_at；用 `FOR UPDATE SKIP LOCKED` 领取任务；心跳超时（默认 60 秒）即视为租约过期，可以被其他 worker 回收 |
-| `paper_accounts` / `orders` / `trades` / `positions_daily` / `nav_daily` / `pipeline_runs` | 模拟盘状态 |
+| `llm_calls` / `llm_cache` / `llm_reservations` | 计费记录、结果缓存（含 `pinned` 供 eval 固定）与带 `expires_at` 的并发预算预留 |
+| `jobs` | kind、payload、status（`queued | running | succeeded | dead | cancelled`；重试期间保持 queued，达到上限后转为 dead，人工可以重试 dead 的 job）、priority、run_after、attempts、max_attempts、unique_key、locked_by、locked_at、heartbeat_at、last_error、result、finished_at；用 `FOR UPDATE SKIP LOCKED` 领取任务；心跳超时（默认 60 秒）即视为租约过期，可以被其他 worker 回收 |
+| `paper_accounts` / `orders` / `trades` / `oms_events` / `positions_daily` / `nav_daily` / `pipeline_runs` / `kill_switch_state` | 模拟盘状态、OMS 事件流与持久化 kill-switch 状态（`pipeline_runs.id` 为 `pl_<ULID>`） |
 | `alerts` / `daily_reports` | 告警（按指纹去重）；日报加 faithfulness 结果 |
-| `audit_log` | actor、action、subject、before、after、prev_hash、hash；哈希链，可以校验是否被篡改 |
-| `users` / `api_keys` | 角色：researcher、approver、admin |
+| `audit_log` / `audit_anchors` | actor、action、subject、before、after、prev_hash、hash；哈希链与每日链头锚点，可以校验是否被篡改 |
+| `users` / `api_keys` / `revoked_tokens` / `idempotency_keys` / `app_settings` | 角色：researcher、approver、admin；JWT 吊销表、HTTP `Idempotency-Key` 幂等表、运行期可调设置（如 `approval.allow_self`、`approval.ttl_hours`） |
 
 ### 5.7 服务层（详见 `docs/design/api.md`）
 
 **API**（FastAPI，前缀 `/api/v1`）
 
-- `POST /runs`（返回 202）；`GET /runs`、`GET /runs/{id}`、`GET /runs/{id}/trials`、`GET /runs/{id}/events`（SSE）；`POST /runs/{id}/cancel`
-- `GET /approvals?status=pending`；`POST /approvals/{id}/decision`（approver 角色，`reason` 必填）
+- `POST /runs`（返回 202）；`GET /runs`、`GET /runs/{id}`、`GET /runs/{id}/trials`、`GET /runs/{id}/report`、`GET /runs/{id}/events`（SSE）；`POST /runs/{id}/cancel`
+- `GET /approvals?status=pending`、`GET /approvals/{id}`、`POST /approvals/{id}/decision`（approver 角色，`reason` 必填）
 - `GET /factors`、`GET /factors/{id}`、`POST /factors/{id}/promote`、`POST /factors/{id}/retire`（这两个接口只创建审批）
-- `GET /backtests/{id}`、`GET /paper/{acct}/nav|positions|orders`、`GET /alerts`、`GET /reports/daily/{date}`
+- `GET /backtests`、`GET /backtests/{id}`、`GET /pipeline/runs`、`GET /paper/{acct}/nav|positions|orders`、`GET /alerts`、`POST /alerts/{id}/ack`、`GET /reports/daily`、`GET /reports/daily/{date}`
 - `GET /paper/{acct}/trades|reconciliation`、`GET /notifications/stream`（全局 SSE：待审批和告警）
 - kill-switch：`GET /ops/kill-switch`、`POST /ops/kill-switch/engage`（admin）、`POST /ops/kill-switch/release-request`（创建 release 审批，要求对账通过）
-- `POST /auth/login|refresh|logout`、`GET /auth/me`、`/me/api-keys`、`/admin/users`、`POST /admin/jobs`（手动投递）、`POST /admin/schedules/daily/trigger`
-- `GET /llm/usage`、`GET /snapshots`
+- `POST /auth/login|refresh|logout`、`GET /auth/me`、`/me/api-keys`、`/admin/users`、`GET/POST /admin/jobs`、`POST /admin/jobs/{id}/retry`、`POST /admin/schedules/daily/trigger`、`GET/PATCH /admin/settings`、`GET /admin/audit/verify`
+- `GET /llm/usage`、`GET /snapshots`、`GET /settings/llm-routing`
 - 运维端点挂在**根路径**：`GET /healthz`、`GET /readyz`、`GET /metrics`（nginx 对外屏蔽 `/metrics`）
 
-**SSE**：`agent_events` 写入时触发 `NOTIFY run_events`。API 用一个 LISTEN 连接按 run_id 分发；断线重连时依据 `Last-Event-ID` 从表里补发。
+**SSE**：`agent_events` 写入触发 `NOTIFY run_events`，状态变更触发 `run_status`，全局事件触发 `notifications`，队列入队触发 `jobs_new`。API 用一个 LISTEN 连接按 run_id 分发；连接时**先订阅再补查**，断线重连时依据 `Last-Event-ID` 从表里补发。
 
 **Worker**：
 
-- 任务种类：`research.start`、`research.resume`、`data.update`、`pipeline.daily`、`monitor.daily`、`eval.run`。
-- 图遇到 interrupt 时，run 状态设为 awaiting_approval，当前任务结束。审批决定写入后，API 再投递 `research.resume`，用 `Command(resume=decision)` 恢复同一个 thread。
+- 任务种类：`research.start`、`research.resume`、`data.update`、`pipeline.daily`、`monitor.daily`、`eval.run`。单进程 asyncio 并发槽位，图节点、LLM Router 与 `AsyncPostgresSaver` 全链路异步，避免阻塞 10s 心跳与 25s 优雅关机。
+- LangGraph 1.x 中 `astream()` 内部吞掉 `GraphInterrupt` 后正常返回：worker 在图返回后调用 `await graph.aget_state(config)`，若 `state.interrupts` 非空则设 run 为 `awaiting_approval` 并结束当前任务；审批决定写入后，API 投递 `research.resume`，worker 按 `interrupt.value["approval_id"]` 匹配 `interrupt_id` 并用 `Command(resume={interrupt_id: payload})` 恢复同一个 thread。
 
 **Scheduler**：APScheduler 运行在 worker 内，用 `pg_advisory_lock` 保证只有一个实例生效。每个交易日 16:30（Asia/Shanghai）依次投递 `data.update`、`pipeline.daily`、`monitor.daily`，unique_key 用 `kind:date`，保证幂等。
 
@@ -524,7 +527,7 @@ Claude Code 会话会自动对应一个 `interactive` 类型的 run，拥有独�
 |---|---|---|
 | unit | 迁移 qtc 测试：qtc 共 103 个测试函数、133 个用例，迁移其中 99 个函数、125 个用例，不迁移 4 个面试题函数。来源是 mini_quant、mini_trader 和 phase-01 项目，逐文件清单见 testing-and-evals.md。另外补充 DSL、统计、护栏、router 的测试 | `AP_OFFLINE=1 pytest tests/unit` |
 | golden | 在 qtc 缓存数据上，AlphaPilot 的回测和 IC 结果与 qtc 原输出一致（误差 1e-8 以内） | `pytest tests/golden` |
-| agent | FakeLLM 加 MemorySaver 覆盖 9 个场景：正常流程（含两次 interrupt）、DSL 修复、预算耗尽产出阴性报告、越权调用 holdout、伪造数字被拦截、DeepSeek 空白 JSON 重试、429 回退、审批人拒绝全部候选、worker 崩溃后从 checkpoint 恢复 | `pytest tests/agent` |
+| agent | FakeLLM 加 MemorySaver 覆盖 10 个场景（A1–A10）：正常流程（含两次 interrupt）、DSL 修复、预算耗尽产出阴性报告、越权调用 holdout、伪造数字被拦截、DeepSeek 空白 JSON 重试、429 回退、审批人拒绝全部候选、worker 崩溃后从 checkpoint 恢复、审批过期走 `resume(expire)` | `pytest tests/agent` |
 | integration | docker 中的 Postgres：迁移、队列并发、SSE 补发、审计哈希链、完整 API 流程 | `pytest -m integration` |
 | e2e | Playwright：创建 run、审批、查看报告（compose 加 fake LLM） | `pnpm -C web e2e` |
 | evals | DSL 合法率、重复率、护栏违规（必须为 0）、faithfulness 通过率、单次成本；**植入因子召回率**；**零信号面板 FDR** | `ap eval run --suite core` |
@@ -571,6 +574,7 @@ CI（GitHub Actions）依次运行：ruff、mypy（core、quant、tools 用 stri
 | 版本 | 日期 | 变更 |
 |---|---|---|
 | v1.0 | 2026-11-08 | 初版 |
+| v1.3.2 | 2026-12-10 | 全面文档交叉审查纠偏：(1) 解除 M1 阻断：消除 `quant`↔`data` 依赖环（在 `quant/contracts.py` 抽 Protocol）、Parquet CAS 自带 `symbol` 与 `trade_date` 列并修正 DuckDB 视图、统一 `DailyPipeline` 5 步 + `run_daily`/`PipelineStore` 与 M1 模块路径、补齐 `canonical_hash` 除法与 `-0.0`、`lookahead_scan` 窗口笔误及 DSR `skew`/`kurt` 防护；(2) 修复数据库与工具层漏洞：统一 `pl_<ULID>`、移除非 IMMUTABLE 的 `AT TIME ZONE` 表达式索引、修正 `audit_verify` `gap` 判断顺序、加严 `approvals_guard`/`factors_transition`/`approvals_ops_once`/`trials_dedup`、新增 `trial_reservations` 与 `llm_reservations.expires_at`、修正 `backtest.run` 幂等键含 `{method}:{top_n}:{n_quantiles}`、补齐北交所脱敏正则与 G6 内存策略；(3) 修复 Agent/Router/Worker/前端协议漏洞：全链路改为 `async` 避免阻塞单进程 asyncio worker、修正 LangGraph 1.x `aget_state().interrupts` 检测与移除 `interrupt_id` 鸡生蛋、修复 critic R2 死循环/缺失边/`evidence_level`/`faithfulness` 容差、修复 `run_tool_loop` 无上限/Anthropic `parse+tools`/DeepSeek `strict_tool` `reasoning_content`/submit 修复 400 并抽 `HolidayCalendar` 与 `AccountingStore` 满足 R5、修复 SSE 先订阅后补查、Worker CAS/reaper/replay 隔离、Auth/CSRF `Path=/`、前端 401 重放与 SSE 204 死循环及 nginx 安全头；(4) 同步 `honesty-charter.md`、统一 `hard_fail`/`warnings`/`Family`/`CandidateCard`/`ops_action` 执行路径与 `k_hypotheses=3`，并回填全部剩余 `⊕` 扩展项 |
 | v1.3.1 | 2026-11-08 | 处理 v1.3 对齐时发现的遗留问题：interactive run 的 register 审批由 MCP 调用 propose 时创建（gate 唯一创建规则的例外），审批唯一性只靠 (run, gate, round)；TTL 唯一来源是 app_settings，非 run 类审批在创建时读取；未选中候选改为 rejected 只在 decide() 中执行；取消 run 时（任何状态）`decided_by=system:cancel`，事件沿用 register_expired；propose 重跑命中已有审批时直接返回；local 用户角色为 admin，MCP stdio 在 Postgres 下由 AP_API_KEY 确定 actor；thread_id 对 interactive 为 NULL；内存存储下 `AP_LOCAL_USER` 默认解析为 local 用户；HOLDOUT 回测要求同窗口已有 holdout.evaluate trial，与 HOLDOUT 有交集的封存 trial 填写 holdout_window_id；错误码 `sealed-window` 和 payload 字段 `allow_sealed_window` 写入 spec；golden 测试直接 import 内核，属于信任边界**之外**，不受 SealedWindowError 约束，结果也不能注册；第 3 轮评审补充：因子来源字段为 `kind`；MCP 的 research.trials 一律不返回相关因子名；研究型 run 的 round 固定为 0；ensure_pending 在 run 已取消时拒绝；holdout_failed 扩为“没有任何候选通过 holdout”；新增 hypothesis_trials 表；research_runs.created_by 为 NOT NULL；backtests.window 用 RESERVED 取代 FULL；max_corr 的因子名只对 Agent 和 MCP 脱敏，JWT 人类会话返回真实名字；worker 落实取消时也走 services.runs.cancel()；过期和取消后 `approval_items.selected` 保持 null；`POST /admin/jobs` 同步校验回放区间 |
 | v1.3 | 2026-11-08 | 处理第二轮评审：回放区间受控（默认只允许 FORWARD，封存窗口需要开关、写 ledger 和审计）；max_corr 对 Agent 和 MCP 脱敏；window 增加 RESERVED 并给出边界定义；run_id 可为空的条件；幂等键格式统一，重复请求直接复用；审批只由 gate 节点创建，TTL 只有一个来源；过期链路完整写明，interactive run 由 services 直接迁移状态；register 部分批准时，未选中的候选改为 rejected；`ap backtest run` 补全参数，与封存窗口重叠时拒绝而不是截断；因子命名规则只约束 DSL 因子；本地身份只在 M3 之后需要 |
 | v1.2 | 2026-11-08 | 处理 spec 评审的 8 个阻断问题：(1) 明确信任边界，CLI 增加封存窗口开关并写 ledger 和审计，直接 import 内核库得到的结果不能注册；(2) 承认因子库是受控泄漏，registry.list 对 Agent 脱敏；(3) 审批过期走 resume(expire) 的拒绝分支，默认 7 天；(4) 统一审批决策契约，因子增加 rejected 终态；(5) agent_events 的 payload schema 只有一个来源（core/events.py）；(6) trial 增加 split_id 和 sample_every，并纳入查重键，默认 horizon=5、sample_every=5；(7) 名称以支撑文档为准统一（kill-switch 和 admin 端点、approval.allow_self、ops 白名单、job 状态、run kind、outcome 增加 holdout_failed）；(8) CLI 本地身份使用 AP_LOCAL_USER。此外：HOLDOUT 一律记为 PSEUDO_OOS 并附 contamination 标签；相关性检查范围扩到 approved 因子；Monitor Graph 增加重写边；M1 验收要求 AP_REQUIRE_GOLDEN；M2 使用内存 RunStore；统计功效风险；关闭两个待定问题 |

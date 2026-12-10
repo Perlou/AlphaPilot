@@ -12,7 +12,7 @@ AlphaPilot 要复用 qtc 课程中的大量代码：数据层、因子 DSL、统
 - 把需要的代码**迁移**到 `src/alphapilot/` 下对应的子包，改为正常的包内 import，删除 `sys.path` hack。
 - 迁移时只做**有限重构**：补类型注解、统一命名、修已知问题、拆分过大的文件。**不改变算法和数值行为**，用 golden 测试保证结果与 qtc 一致（误差 1e-8 以内）。
 - qtc 的测试一起迁移；qtc 仓库本身保持不动。
-- 提供 `ap data import-qtc --from ../qtc/data/cache`，用于导入 qtc 已有的数据缓存，避免重新下载。
+- 提供 `ap data import-qtc --src ../qtc/data/cache`，用于导入 qtc 已有的数据缓存，避免重新下载。
 
 ## 后果
 

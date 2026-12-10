@@ -1,6 +1,6 @@
 # AlphaPilot 架构总览
 
-> **状态**：草案（M0），等待评审 · **对应 spec 章节**：§3、§4、§5.1、§5.5–§5.7、§6、§7（主文档 `docs/superpowers/specs/2026-11-08-alphapilot-design.md`）· **最后更新**：2026-11-08（已对齐 spec v1.3.1）
+> **状态**：草案（M0），等待评审 · **对应 spec 章节**：§3、§4、§5.1、§5.5–§5.7、§6、§7（主文档 `docs/superpowers/specs/2026-11-08-alphapilot-design.md`）· **最后更新**：2026-12-10（已对齐 spec v1.3.2）
 >
 > 读者：新加入的工程师、面试官。本文按 C4 模型从外到内介绍系统（Context → Container → Component），再给出关键时序、依赖规则、部署视图和横切约定。**冲突时以 spec 为准**；细节以各 `docs/design/*.md` 为准，本文只做导航和汇总。标记 **⊕** 的内容是本文或其他设计文档对 spec 的扩展，需要回填到 spec。
 
@@ -128,7 +128,7 @@ flowchart TB
 | worker | asyncio + APScheduler 3.x | 领取 jobs；运行 Research / Monitor Graph、DailyPipeline、data.update、eval.run；scheduler 只在拿到 advisory lock 的实例上启动 | 不对外提供业务 HTTP（只有 `:9101/metrics`、`/healthz`） |
 | mcp | 官方 `mcp` SDK 2.x 的 `MCPServer`（v1 中叫 FastMCP） | 把 research / ops profile 的工具暴露给外部 Agent；会话映射到 `interactive` run（`thread_id` 为 NULL）；调用 `registry.propose` 时由 services 调用 `ensure_pending` 创建 register 审批（“只由 gate 节点创建”的唯一例外，spec v1.3.1） | 不注册 internal 工具（`holdout.evaluate`、`registry.register`） |
 | postgres | Postgres 16 | 唯一状态存储；队列、事件、checkpoint、审计 | 不存市场行情明细 |
-| 数据湖 | Parquet + DuckDB（嵌入式库，不是服务） | `data/lake/{daily,adj_factor,index,universe,meta}/`；快照内容哈希写入 `data_snapshots` | 只有 worker 的 data.update 写入；其余进程只读 |
+| 数据湖 | Parquet + DuckDB（嵌入式库，不是服务） | `data/lake/{daily,adj_factor,index,etf,universe,meta}/`（文件内自带 `symbol` 列，CAS 内容寻址）；快照内容哈希写入 `data_snapshots` | 只有 worker 的 data.update 写入；其余进程只读 |
 
 **容器间协议一览**
 
@@ -166,7 +166,7 @@ flowchart TB
       direction TB
       JOBS["worker/jobs<br/>claim loop · 心跳 · 重试退避 · 优雅退出"]
       SCH["worker/scheduler<br/>APScheduler · leader 选举 · daily_chain · reaper"]
-      HND["worker/handlers<br/>research.start/resume · data.update · pipeline.daily · monitor.daily · eval.run · ops"]
+      HND["worker/handlers<br/>research.start/resume · data.update · pipeline.daily · monitor.daily · eval.run"]
 
       subgraph ORCH["编排层"]
         AG["agents/<br/>research（Research Graph）<br/>monitor（Monitor Graph）<br/>common（EventSink · ContextBuilder · placeholders · faithfulness）"]
@@ -318,11 +318,11 @@ sequenceDiagram
 
     B->>N: GET /api/v1/runs/{id}/events
     N->>API: 代理（proxy_buffering off）
+    API->>HUB: 先订阅 run_id（asyncio.Queue maxsize=1），消除补查与订阅间的唤醒丢失竞态
     API-->>B: retry: 3000
     API-->>B: event: status（当前状态快照，不带 id）
     API->>PG: SELECT * FROM agent_events WHERE run_id=$1 AND id>0 ORDER BY id LIMIT 500
     API-->>B: id: 1..1830（补齐历史）
-    API->>HUB: 订阅 run_id（asyncio.Queue maxsize=1）
 
     W->>PG: INSERT agent_events (id=1831)
     PG-->>HUB: NOTIFY run_events {"r":"run_01..","i":1831}
@@ -748,7 +748,7 @@ volumes: { pgdata: {}, lake: {}, outputs: {} }
 
 ### 6.2 环境变量清单
 
-所有应用配置都以 `AP_` 开头，嵌套字段用 `__` 分隔（例如 `AP_BUDGET__RUN_USD`）。**密钥只能来自环境变量**，不能写进 YAML，也不能入库（spec §7）。
+所有应用配置都以 `AP_` 开头，嵌套字段用 `__` 分隔（例如 `AP_LLM__BUDGET__RUN_USD`）。**密钥只能来自环境变量**，不能写进 YAML，也不能入库（spec §7）。
 
 | 变量 | 默认值 | 用途 | 使用者 |
 |---|---|---|---|
@@ -759,21 +759,24 @@ volumes: { pgdata: {}, lake: {}, outputs: {} }
 | `AP_OUTPUTS_DIR` | `./outputs` | 报告、eval 结果、回测产物 | worker、cli |
 | `AP_CONFIG_DIR` | `./configs` | YAML 配置目录 | 全部 |
 | `AP_OFFLINE` | `0` | `1` 时不访问网络：数据走缓存或合成，LLM 走缓存或 fake（spec §7） | 全部 |
+| `AP_SYNTHETIC_FALLBACK` | `auto` | `auto | never | force`：控制数据源失败时是否回退合成数据（`quant-core.md` §4.8） | worker、cli |
 | `AP_LLM_CACHE` | `readwrite` | `readwrite`、`readonly`、`off`；eval 和回放必须用 `readonly` | worker、cli |
+| `AP_LLM_STRICT_REPLAY` | `0` | `1` 时 readonly 缓存首次未命中即失败，不再尝试回退链（`llm-router.md` §8.2） | worker、cli |
 | `AP_LLM_DEFAULT` | 空 | 强制所有角色使用同一个模型，例如 `fake:scripted`（e2e、CI） | worker、cli |
 | `AP_FAKE_LLM_SCRIPT` | 空 | FakeLLM 的 YAML 脚本路径 | worker、测试 |
 | `DEEPSEEK_API_KEY` | — | DeepSeek 密钥（**核心**，真实研究时必填） | worker、cli |
-| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | strict tool call 时改为 `/beta` | worker |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | 覆盖 `llm.yaml` 中的默认基址（strict tool call 另走 `beta_base_url`） | worker |
 | `ANTHROPIC_API_KEY` | —（可选） | 不设时回退链自动跳过 anthropic，并记一条事件 | worker |
-| `OLLAMA_BASE_URL` | `http://localhost:11434/v1`（容器内为 `http://host.docker.internal:11434/v1`） | 本地模型 | worker |
+| `OLLAMA_BASE_URL` | `http://localhost:11434/v1`（容器内为 `http://host.docker.internal:11434/v1`） | 覆盖 `llm.yaml` 中的本地 Ollama 地址 | worker |
 | `AP_JWT_KEYS` | —（prod 必填） | JSON 列表 `[{"kid","secret"}]`，第一个用于签发（`api.md` §1.1） | api |
+| `AP_COOKIE_SECURE` | `1`（prod 强制 1） | `0` 时允许本地 HTTP 开发下发不带 `Secure` 标记的认证 cookie（`api.md` §1.1） | api |
 | `AP_API_URL`、`AP_API_KEY` | `http://localhost:8000`、— | CLI 的 H 模式；MCP stdio 在 Postgres 存储（M4 及以后）下用 `AP_API_KEY` 映射到用户、确定 actor，内存存储下 actor 为自动创建的 local 用户（spec v1.3.1） | cli、mcp |
 | `AP_LOCAL_USER` | —（内存存储下未设置时默认解析为 `local` 用户；Postgres 存储（M4 及以后）写审批或审计的本地命令必填；M1、M2 命令不需要） | CLI 本地模式的身份，对应 users 表中的用户；审计标记 `channel=cli_local`。内存存储（M2 的 MCP stdio、M3）自动创建 `username=local` 的用户（id 为 `usr_` 加 ULID，角色 admin），未设置时默认解析为它（spec v1.3.1）；M4 之后用 `ap user create` 创建。**MCP stdio 不读取这个变量** | cli |
 | `AP_REQUIRE_GOLDEN` | `0` | `1` 时缺少 qtc 缓存的 golden 测试改为失败；M1 验收命令必须带上 | 测试 |
 | `AP_WORKER_CONCURRENCY` | `4` | worker 槽位总数 | worker |
 | `AP_WORKER_GRACE_S` | `25` | 优雅退出等待时间 | worker |
 | `AP_SCHEDULER_ENABLED` | `1` | `0` 时这个 worker 不参与 leader 选举（`ap worker --no-scheduler`） | worker |
-| `AP_BUDGET__RUN_USD`、`AP_BUDGET__DAILY_USD` | `0.5`、`5` | 覆盖 `configs/llm.yaml` 中的美元上限（spec §7） | worker |
+| `AP_LLM__BUDGET__RUN_USD`、`AP_LLM__BUDGET__DAILY_USD` | `0.5`、`5` | 覆盖 `configs/llm.yaml` 中的美元上限（spec §7） | worker |
 | `AP_LOG_LEVEL`、`AP_LOG_FORMAT` | `INFO`、`json`（dev 为 `console`） | structlog 输出 | 全部 |
 | `AP_QTC_CACHE` | `../qtc/data/cache` | `ap data import-qtc` 和 golden 测试的数据来源 | cli、测试 |
 | `AP_VNPY_ENABLED` | `0` | 启用 vnpy 网关（需要安装 `[vnpy]` extra） | worker |
@@ -851,8 +854,9 @@ uv run ap mcp serve --profile research --transport http --port 8765   # 可选
 
 ```
 AlphaPilotError
+├─ ConfigError                 # 启动阶段配置非法（例如 YAML 含密钥字段）
 ├─ DomainError                 # 内核：DSLError、InvalidTransition、OverfillError、PipelineError、SyntheticDataForbidden、InvalidState
-├─ GuardrailError              # 工具层：BudgetExceeded、HoldoutViolation、DataCutoffViolation、ApprovalForbidden、ProfileForbidden、RedactionViolation
+├─ GuardrailError              # 工具层与信任边界：SealedWindowError、BudgetExceeded、HoldoutViolation、DataCutoffViolation、ApprovalForbidden、ProfileForbidden、RedactionViolation（CLI 退出码 5）
 ├─ ProviderError (retryable)   # LLM：RateLimited(429)、ProviderUnavailable(5xx)、ProviderTimeout、Refusal、StructuredOutputError、LLMUnavailable
 ├─ InfraError (retryable)      # db、数据源：DatabaseUnavailable、SourceUnavailable、LeaseLost
 └─ RunCancelled / StopRequested
@@ -906,7 +910,7 @@ AlphaPilotError
 | canonical_hash | AST 规范化后的 `sha256` 十六进制；候选 key 取前 12 位 | `quant.dsl` |
 | LLM 缓存键 | `sha256(provider, model, messages, schema, params)` | `llm/cache` |
 | job unique_key | `{kind}:{业务键}`，例如 `data.update:2026-11-06`、`research.resume:{approval_id}` | 投递方 |
-| trial idempotency_key | 只认 spec §5.6 trials 行那一份：`run:{run_id}:eval:{canonical_hash}:{split_id}:{horizon}:{sample_every}`、`run:{run_id}:bt:{canonical_hash}:{window}`、`run:{run_id}:ho:{canonical_hash}`、`cli:{user_id}:{config_hash}:{from}:{to}`、`replay:{user_id}:{strategy_version}:{from}:{to}`；重复执行直接复用已有记录 | tools / services |
+| trial idempotency_key | 只认 spec §5.6 trials 行那一份：`run:{run_id}:eval:{canonical_hash}:{split_id}:{horizon}:{sample_every}`、`run:{run_id}:bt:{canonical_hash}:{window}:{method}:{top_n}:{n_quantiles}`、`run:{run_id}:ho:{canonical_hash}`、`cli:{user_id}:{config_hash}:{from}:{to}`、`replay:{user_id}:{strategy_version}:{from}:{to}`；重复执行直接复用已有记录 | tools / services |
 
 ULID 用 `python-ulid` 的单调生成器，大写 Crockford base32，按时间可排序。对外展示时不截断。
 

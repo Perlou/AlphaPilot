@@ -1,6 +1,6 @@
 # LLM Router 详细设计
 
-> **状态**：草案（M0），等待评审 · **对应 spec 章节**：§4（ADR-0005、ADR-0008）、§5.5、§7（可复现、成本、离线、安全）、§8.1 · **最后更新**：2026-11-08（已对齐 spec v1.2）
+> **状态**：草案（M0），等待评审 · **对应 spec 章节**：§4（ADR-0005、ADR-0008）、§5.5、§7（可复现、成本、离线、安全）、§8.1 · **最后更新**：2026-12-10（已对齐 spec v1.3.2）
 > 以 spec 为准。本文对 spec 的增补都标了 **〔增补〕**。DeepSeek 的事实已于 2026-11-08 按 api-docs.deepseek.com 核对；Claude 的事实来自 Anthropic 官方文档。
 
 ---
@@ -210,7 +210,7 @@ pricing_schemes:
       - {days: [mon, tue, wed, thu, fri], start: "01:00", end: "04:00"}
       - {days: [mon, tue, wed, thu, fri], start: "06:00", end: "10:00"}
     off_peak_on: cn_statutory_holidays   # 中国法定节假日全天按非高峰计价
-    holiday_source: calendar             # 默认取 data/ 的交易日历；也可以在 holiday_overrides 中手工补充
+    holiday_source: calendar             # 通过 HolidayCalendar Protocol 由组合根注入交易日历（llm 层不直接 import data/，符合 R5）；也可以在 holiday_overrides 中手工补充
     holiday_overrides: []
     unknown_holiday_policy: peak         # 无法确定是否为节假日时，按高峰计价（宁可高估成本）
     straddle_policy: peak_if_any         # 请求开始或结束时间只要有一个落在高峰时段，就按高峰计价
@@ -342,30 +342,30 @@ roles:
 ```python
 class DeepSeekProvider:
     def __init__(self, cfg):
-        http = httpx.Client(trust_env=False, timeout=cfg.timeout_s)   # 不读 https_proxy，直连 api.deepseek.com
-        key = os.environ[cfg.api_key_env]                             # 密钥只从环境变量读取
-        self.client = OpenAI(base_url=cfg.base_url, api_key=key, http_client=http, max_retries=0)
-        self.beta = OpenAI(base_url=cfg.beta_base_url, api_key=key, http_client=http, max_retries=0)
+        http = httpx.AsyncClient(trust_env=False, timeout=cfg.timeout_s)   # 异步客户端，不读 https_proxy，直连 api.deepseek.com
+        key = os.environ[cfg.api_key_env]                                  # 密钥只从环境变量读取
+        self.client = AsyncOpenAI(base_url=cfg.base_url, api_key=key, http_client=http, max_retries=0)
+        self.beta = AsyncOpenAI(base_url=cfg.beta_base_url, api_key=key, http_client=http, max_retries=0)
 
-    def chat(self, req: ChatRequest) -> ChatResponse:
-        need_rc = req.thinking.enabled and bool(req.tools)            # 只有这种情况必须回传 reasoning_content
+    async def chat(self, req: ChatRequest) -> ChatResponse:
+        tools = list(req.tools)
+        if req.mode == "strict_tool":
+            tools.append(submit_tool(req.schema_model))                    # submit_<schema>，参数就是输出 schema
+        need_rc = req.thinking.enabled and bool(tools)                     # 必须在追加 submit_tool 之后判断，否则 strict_tool 修复轮会漏传 reasoning_content 报 400
         kw = dict(model=req.model, max_tokens=req.max_tokens, timeout=req.timeout_s,
                   messages=to_openai(req.messages, include_reasoning=need_rc))
         extra = {"thinking": {"type": "enabled" if req.thinking.enabled else "disabled"}}
         if req.thinking.enabled:
-            extra["reasoning_effort"] = req.thinking.effort           # low | high | max；放在 extra_body 里（见 §12.1）
+            extra["reasoning_effort"] = req.thinking.effort                # low | high | max；放在 extra_body 里（见 §12.1）
         elif req.temperature is not None:
-            kw["temperature"] = req.temperature                       # thinking 模式下不传采样参数
+            kw["temperature"] = req.temperature                            # thinking 模式下不传采样参数
         if req.mode == "json_object":
             kw["response_format"] = {"type": "json_object"}
-        tools = list(req.tools)
-        if req.mode == "strict_tool":
-            tools.append(submit_tool(req.schema_model))               # submit_<schema>，参数就是输出 schema
         if tools:
             kw["tools"] = [to_openai_tool(t, strict=req.mode == "strict_tool") for t in tools]
             kw["tool_choice"] = req.tool_choice
         client = self.beta if req.mode == "strict_tool" else self.client
-        r = client.chat.completions.create(**kw, extra_body=extra)
+        r = await client.chat.completions.create(**kw, extra_body=extra)
         m = r.choices[0].message
         return ChatResponse(
             content=m.content, tool_calls=parse_tool_calls(m.tool_calls),
@@ -386,7 +386,7 @@ class DeepSeekProvider:
 
 ```python
 class AnthropicProvider:
-    def chat(self, req):
+    async def chat(self, req):
         sys, msgs = to_anthropic(req.messages)                         # system 单独传；连续的 tool 结果合并进一条 user 消息
         kw = dict(model=req.model, max_tokens=req.max_tokens, system=sys, messages=msgs, timeout=req.timeout_s)
         oc: dict = {}
@@ -395,7 +395,8 @@ class AnthropicProvider:
             if req.thinking.enabled:
                 oc["effort"] = req.thinking.effort                     # low | high | max；各模型支持哪些档位，M3 用 Models API 确认
         elif "budget_thinking" in feats(req.model) and req.thinking.enabled:   # haiku-4-5
-            kw["thinking"] = {"type": "enabled", "budget_tokens": {"low": 2048, "high": 8192, "max": 16000}[req.thinking.effort]}
+            raw_budget = {"low": 2048, "high": 8192, "max": 16000}[req.thinking.effort]
+            kw["thinking"] = {"type": "enabled", "budget_tokens": min(raw_budget, max(1024, req.max_tokens - 1024))}
         # 永远不传 temperature、top_p、top_k（opus-5 和 sonnet-5 传了会返回 400）
         if req.tools:
             kw["tools"] = [{"name": t.wire_name, "description": t.description,
@@ -403,11 +404,11 @@ class AnthropicProvider:
             kw["tool_choice"] = {"type": req.tool_choice}              # 只用 auto 或 none
         if oc:
             kw["output_config"] = oc
-        if req.mode == "native":
-            r = self.client.messages.parse(**kw, output_format=req.schema_model)   # SDK 会转成 output_config.format
-            parsed = r.parsed_output.model_dump() if r.stop_reason not in ("refusal", "max_tokens") else None
+        if req.mode == "native" and not req.tools:                     # 带 tools 的 ReAct 轮统一走 create + submit_tool，避免 tool_use 时 parsed_output 为 None
+            r = await self.client.messages.parse(**kw, output_format=req.schema_model)   # SDK 会转成 output_config.format
+            parsed = r.parsed_output.model_dump() if (r.parsed_output is not None and r.stop_reason not in ("refusal", "max_tokens")) else None
         else:
-            r = self.client.messages.create(**kw); parsed = None
+            r = await self.client.messages.create(**kw); parsed = None
         return ChatResponse(content=join_text(r.content), tool_calls=tool_uses(r.content),
                             reasoning=ReasoningTrace(provider="anthropic", model=req.model,
                                                      blocks=thinking_blocks(r.content)),
@@ -421,7 +422,7 @@ class AnthropicProvider:
 
 ### 5.3 ollama.py 与 fake.py
 
-- `ollama.py` 复用 `to_openai()`，`api_key="ollama"`，`httpx.Client(trust_env=False)`。thinking 参数不发送；返回内容中如果有 `<think>…</think>`，先剥掉再解析（§12.3）。
+- `ollama.py` 复用 `to_openai()`，`api_key="ollama"`，`httpx.AsyncClient(trust_env=False)` + `AsyncOpenAI`。thinking 参数不发送；返回内容中如果有 `<think>…</think>`，先剥掉再解析（§12.3）。
 - `fake.py` 见 §11。
 
 ---
@@ -497,40 +498,46 @@ flowchart TD
 ### 7.3 伪代码
 
 ```python
-def run_tool_loop(self, role, messages, tools, max_steps, *, executor, final_schema, ctx):
+async def run_tool_loop(self, role, messages, tools, max_steps, *, executor, final_schema, ctx):
     rc = self.cfg.roles[role]
-    history, used, metas, rounds_after_limit = list(messages), 0, [], 0
+    history, used, metas, rounds_after_limit, nudge_turns, turn = list(messages), 0, [], 0, 0, 0
     for ref in self.chain(role, ctx):                               # 外层循环负责回退
         history = self._adapt_history(history, target=ref)          # reasoning 来自其他模型时折叠对话
         try:
             while True:
+                turn_ctx = ctx.with_step(turn); turn += 1           # 每轮递增 step，匹配 FakeLLM 脚本
                 offer_tools = used < max_steps
                 req = self._build(ref, rc, history,
                                   tools=(tools if offer_tools else []) + [submit_tool(final_schema)],
                                   tool_choice="auto")
-                resp, meta = self._call_with_retries(ref, req, ctx)  # 包括缓存、预算、计费、空白重试和传输重试
+                resp, meta = await self._call_with_retries(ref, req, turn_ctx)  # 包括缓存、预算、计费、空白重试和传输重试
                 metas.append(meta)
                 history.append(Message(role="assistant", content=resp.content,
                                        tool_calls=resp.tool_calls, reasoning=resp.reasoning))  # reasoning 必须保存下来
                 submit = next((c for c in resp.tool_calls if c.name == submit_name(final_schema)), None)
                 if submit:
-                    obj = self._validate_or_repair(final_schema, submit.arguments, history, ref, ctx)
+                    # 校验失败时，_validate_or_repair 必须先补一条针对 submit.id 的 role="tool" 错误消息再继续，避免 DeepSeek/Anthropic 400
+                    obj = await self._validate_or_repair(final_schema, submit, history, ref, turn_ctx)
                     return ToolLoopResult(obj, history, used, metas)
                 if not resp.tool_calls:                             # 模型直接输出了文字
                     obj = try_parse(final_schema, resp.content)
                     if obj: return ToolLoopResult(obj, history, used, metas)
+                    nudge_turns += 1
+                    if nudge_turns > 2:                             # 防止无工具调用陷入死循环，强制走 complete_structured 收尾
+                        obj, m = await self.complete_structured(role, collapse(history) + [FINALIZE_MSG], final_schema, ctx=turn_ctx)
+                        return ToolLoopResult(obj, history, used, metas + [m])
                     history.append(Message(role="user", content=NUDGE_SUBMIT))
                     continue
                 for call in resp.tool_calls:                        # 一轮里并行的多个调用，每个都算一次
                     if used >= max_steps:
                         result = ToolResult.error("E_STEP_LIMIT", "工具调用次数已用完，请调用 submit")
                     else:
-                        result = executor(call.name, call.arguments)   # 走 gateway.call；GuardrailError 已经转换成 ok=False
+                        result = await executor(call.name, call.arguments)   # 走 gateway.call；GuardrailError 已经转换成 ok=False
                         used += 1
                     history.append(Message(role="tool", tool_call_id=call.id, content=wrap_untrusted(call.name, result)))
                 rounds_after_limit += used >= max_steps
                 if rounds_after_limit > 2:                          # 额度用完后催了 2 轮仍不交卷：强制收尾
-                    obj, m = self.complete_structured(role, collapse(history) + [FINALIZE_MSG], final_schema, ctx=ctx)
+                    obj, m = await self.complete_structured(role, collapse(history) + [FINALIZE_MSG], final_schema, ctx=turn_ctx)
                     return ToolLoopResult(obj, history, used, metas + [m])
         except FallbackTrigger as e:
             self._emit_fallback(ref, e, ctx)
@@ -656,12 +663,12 @@ def cost_usd(model_cfg, usage: Usage, t_start: datetime, t_end: datetime) -> tup
 
 ### 9.3 预算执行
 
-1. **调用前预留**：
+1. **调用前预留**（通过 `llm/accounting.py` 定义的 `AccountingStore` Protocol 执行，Postgres 实现在 `db/` 并由组合根注入，保持 `llm` 层不直接 import `db`/SQLAlchemy，符合 R5）：
    - 估算费用 `est = 输入 token 估计 × cache_miss 价格（按当前时段）+ est_output_tokens × output 价格`。输入 token 估计为 `ceil(中日韩字符数 × 0.7 + 其余字符数 × 0.3)`，这个系数偏保守。
    - run 级：`run_spent + run_reserved + est > run_usd − (pool == "normal" ? report_reserve_usd : 0)` 时抛 `BudgetExceeded(E_BUDGET_LLM)`。
-   - 日级：通过 `pg_advisory_xact_lock(hashtext('llm_daily:'||day))` 加锁，检查 `当日已花 + 进行中的预留 + est > daily_usd`。
+   - 日级：Postgres 实现通过 `pg_advisory_xact_lock(hashtext('llm_daily:'||day))` 加锁，检查 `当日已花 + 未过期预留(expires_at > now()) + est > daily_usd`。
    - 回退额度：当前 ModelRef 不是链中第一项时，还要检查 `run_spent_non_primary + est > fallback_run_usd`。
-   - 预留记录写入 `llm_reservations`，调用结束（成功或失败）后删除。
+   - 预留记录写入 `llm_reservations`（带 `expires_at = now() + timeout_s + 60s`，防止 worker 被 SIGKILL 后永久占预算），调用结束（成功或失败）后删除，超时行由 reaper 清理。
 2. **调用后结算**：按实际 usage 计算 `cost_usd`，写入 `llm_calls`，并累加到 `research_runs.llm_cost_usd`。超支最多不超过一次调用的实际费用（因为预估用的是 `est_output_tokens`）。之后的调用会被第 1 步拦住。
 3. **跨 provider 累计**：无论走的是哪个 provider，费用都按各自的价格计入**同一个** run 级额度和日级额度（spec §7：“若回退到 Claude，同样受这两个上限约束”）。回退到 Claude 时预估费用会明显变高，第 1 步会如实反映这一点。
 4. 花费达到 80% 时发 `llm{kind:"budget_warn"}` 事件，超额时发 `guardrail{code:"E_BUDGET_LLM"}` 事件。`GET /llm/usage` 汇总 `llm_calls` 的数据。
@@ -703,7 +710,7 @@ def cost_usd(model_cfg, usage: Usage, t_start: datetime, t_end: datetime) -> tup
 | `guardrail{code:"E_BUDGET_LLM"}` | 预算超限 | `est`、`spent`、`limit`、`scope:"run"\|"daily"\|"fallback"` |
 | `error` | `LLMBadRequest`，或折叠前的 assert 失败 | `exc_type`、`message`（截断） |
 
-Prometheus 指标：`ap_llm_calls_total{provider,model,role,outcome}`、`ap_llm_cost_usd_total{provider,model}`、`ap_llm_latency_seconds`（直方图）、`ap_llm_fallback_total{from,to,reason}`、`ap_llm_cache_hits_total{role}`、`ap_llm_server_cache_hit_ratio{model}`。
+Prometheus 指标（与 `api.md` §8 统一）：`ap_llm_calls_total{provider,model,role,outcome}`、`ap_llm_tokens_total{provider,model,kind}`、`ap_llm_cost_usd_total{provider,model,role,peak}`、`ap_llm_latency_seconds`（直方图）、`ap_llm_fallback_total{from,to,reason}`、`ap_llm_cache_hits_total{role}`、`ap_llm_server_cache_hit_ratio{model}`。
 
 ---
 

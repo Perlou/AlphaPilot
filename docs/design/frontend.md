@@ -1,6 +1,6 @@
 # AlphaPilot Web 控制台详细设计
 
-> **状态**：草案（待评审）· **对应 spec 章节**：§2、§5.7、§5.8、§8（主文档 `docs/superpowers/specs/2026-11-08-alphapilot-design.md`）；接口细节见 `docs/design/api.md` · **最后更新**：2026-11-08（已对齐 spec v1.3.1）
+> **状态**：草案（待评审）· **对应 spec 章节**：§2、§5.7、§5.8、§8（主文档 `docs/superpowers/specs/2026-11-08-alphapilot-design.md`）；接口细节见 `docs/design/api.md` · **最后更新**：2026-12-10（已对齐 spec v1.3.2）
 >
 > 前端只做“展示加人工决策”，**不重复实现任何业务判定**：hard_fail、能否批准、是否 self_approved 等，都以服务端返回的 `viewer` 和 `block_reasons` 为准（见 api.md §2.3）。
 
@@ -96,6 +96,7 @@ web/
 | `/approvals` | 审批中心 | researcher（只读） | `?status=pending&kind=&id=apv_...`；左边列表，右边详情 |
 | `/factors` | 因子库看板 | researcher | `?q=` |
 | `/factors/:factorId` | 因子详情 | researcher | |
+| `/backtests` | 回测列表 | researcher | `?run_id=&factor_id=`（对应侧边栏 `◫ 回测` 与 `GET /backtests`） |
 | `/backtests/:backtestId` | 回测报告 | researcher | |
 | `/paper/:acct?` | 模拟盘 | researcher | 默认账户是 `paper-main`；`?date=` |
 | `/alerts` | 告警与日报 | researcher | `?date=YYYY-MM-DD&tab=report|alerts` |
@@ -155,8 +156,26 @@ const csrf: Middleware = {
   },
 };
 const problems: Middleware = {
-  async onResponse({ response }) {
-    if (response.status === 401 && !response.url.includes("/auth/")) await refreshOnce(); // 单飞刷新；失败则跳转登录
+  async onRequest({ request }) {
+    // 保留克隆体供 401 刷新后单次重放（防止 body 流已被消费）
+    (request as Request & { _replay?: Request })._replay = request.clone();
+    return request;
+  },
+  async onResponse({ request, response }) {
+    const req = request as Request & { _replay?: Request; _retried?: boolean };
+    if (response.status === 401 && !response.url.includes("/auth/") && !req._retried) {
+      await refreshOnce(); // 单飞刷新；失败则跳转登录
+      if (req._replay) {
+        const retryReq = req._replay;
+        (retryReq as Request & { _retried?: boolean })._retried = true;
+        const csrfToken = document.cookie.match(/(?:^|; )ap_csrf=([^;]+)/)?.[1];
+        if (retryReq.method !== "GET" && csrfToken) retryReq.headers.set("X-CSRF-Token", decodeURIComponent(csrfToken));
+        const retried = await fetch(retryReq);
+        if (!retried.ok && retried.headers.get("content-type")?.includes("problem+json"))
+          throw new ProblemError(await retried.clone().json(), retried.headers.get("X-Request-ID"));
+        return retried;
+      }
+    }
     if (!response.ok && response.headers.get("content-type")?.includes("problem+json"))
       throw new ProblemError(await response.clone().json(), response.headers.get("X-Request-ID"));
     return response;
@@ -190,7 +209,7 @@ export const qk = {
     detail:    (id: string) => ["approvals", "detail", id] as const,
   },
   factors:     { all: ["factors"] as const, list: (f) => ["factors", "list", f] as const, detail: (id: number) => ["factors", "detail", id] as const },
-  backtests:   { detail: (id: string) => ["backtests", "detail", id] as const },
+  backtests:   { all: ["backtests"] as const, list: (f?: BacktestFilters) => ["backtests", "list", f ?? {}] as const, detail: (id: string) => ["backtests", "detail", id] as const },
   paper:       { nav: (a, r) => ["paper", a, "nav", r] as const, positions: (a, d) => ["paper", a, "positions", d] as const,
                  orders: (a, d) => ["paper", a, "orders", d] as const, trades: (a, d) => ["paper", a, "trades", d] as const,
                  recon: (a, d) => ["paper", a, "recon", d] as const },
@@ -221,8 +240,8 @@ export const qk = {
 | 通知流 `alert.created` | `["alerts"]` |
 | 通知流 `kill_switch.changed` | `killSwitch` |
 | 通知流 `pipeline.status` | `pipeline(today)` |
-| 通知流 `run.status` | `runs.detail(id)`、`runs.list` |
-| Run SSE `tool` 事件（带 trial_id） | `runs.trials(id)`，每秒最多失效一次 |
+| 通知流 `run.status` | `runs.detail(id)`、`["runs", "list"]`（前缀失效） |
+| Run SSE `tool` 事件（带 trial_id） | `["runs", "trials", id]`（前缀失效），每秒最多失效一次 |
 | Run SSE `status` | 直接 `setQueryData(runs.detail(id))` 更新状态和预算 |
 
 ### 4.3 `useRunEvents(runId)`
@@ -237,6 +256,9 @@ export function useRunEvents(runId: string): RunEventsState {
   const qc = useQueryClient();
 
   useEffect(() => {
+    // 切换 runId 时必须重置全部状态，防止携带上一个 run 的 lastId 或混合事件
+    lastId.current = 0; terminal.current = false; attempt.current = 0;
+    dispatch({ t: "reset" });
     let es: EventSource | null = null; let timer: number | undefined; let disposed = false;
     const open = () => {
       const url = `/api/v1/runs/${runId}/events` + (lastId.current ? `?last_event_id=${lastId.current}` : "");
@@ -246,21 +268,34 @@ export function useRunEvents(runId: string): RunEventsState {
       for (const type of PERSISTED_TYPES) es.addEventListener(type, (m) => {
         const id = Number((m as MessageEvent).lastEventId);
         if (!Number.isFinite(id) || id <= lastId.current) return;          // 按 id 去重：补发和实时之间的重叠
-        const ev = SseEnvelope.safeParse(JSON.parse((m as MessageEvent).data));
-        if (!ev.success) return reportSchemaDrift(ev.error);               // 不抛异常，只上报
-        lastId.current = id; dispatch({ t: "event", ev: ev.data }); sideEffects(qc, runId, ev.data);
+        try {
+          const ev = SseEnvelope.safeParse(JSON.parse((m as MessageEvent).data));
+          if (!ev.success) return reportSchemaDrift(ev.error);             // 不抛异常，只上报
+          lastId.current = id; dispatch({ t: "event", ev: ev.data }); sideEffects(qc, runId, ev.data);
+        } catch (err) { reportSchemaDrift(err); }
       });
       es.addEventListener("status", (m) => {
-        const s = StatusPayload.parse(JSON.parse(m.data).payload);
-        dispatch({ t: "status", s }); qc.setQueryData(qk.runs.detail(runId), patchStatus(s));
-        if (TERMINAL.has(s.status)) { terminal.current = true; es?.close(); dispatch({ t: "conn", v: "closed" }); }
+        try {
+          const parsed = StatusEnvelope.safeParse(JSON.parse((m as MessageEvent).data));
+          if (!parsed.success) return reportSchemaDrift(parsed.error);
+          const s = parsed.data.payload;
+          dispatch({ t: "status", s }); qc.setQueryData(qk.runs.detail(runId), patchStatus(s));
+          if (TERMINAL.has(s.status)) { terminal.current = true; es?.close(); dispatch({ t: "conn", v: "closed" }); }
+        } catch (err) { reportSchemaDrift(err); }
       });
       es.onerror = () => {
         if (terminal.current || disposed) return;
         if (es?.readyState === EventSource.CONNECTING) { dispatch({ t: "conn", v: "retrying" }); return; } // 浏览器自动重连，会自动带上 Last-Event-ID
-        es?.close();                                                       // CLOSED：收到非 200 响应（401/429/5xx/204）
+        es?.close();                                                       // CLOSED：收到非 200 响应（204/401/429/5xx）
         const delay = Math.min(30_000, 1000 * 2 ** attempt.current++) * (0.8 + Math.random() * 0.4);
-        timer = window.setTimeout(async () => { if (await ensureSession()) open(); }, delay); // 先检查会话，401 时跳转登录
+        timer = window.setTimeout(async () => {
+          if (disposed) return;
+          if (!(await ensureSession())) return;                            // 401 时跳转登录
+          // 防止 204 No Content（终态重连）触发无限重连：先查 run 状态，已终态则停止
+          const detail = await fetchRunDetail(runId);
+          if (detail && TERMINAL.has(detail.status)) { terminal.current = true; dispatch({ t: "conn", v: "closed" }); return; }
+          open();
+        }, delay);
       };
     };
     open();
@@ -333,7 +368,7 @@ export function useRunEvents(runId: string): RunEventsState {
                                                                  └───────────────────────┘
 ```
 
-- **API**：`GET /pipeline/runs?date=today`、`GET /approvals?status=pending`（通知流的 snapshot 提供计数）、`GET /ops/kill-switch`、`GET /paper/paper-main/nav?from=`、`GET /alerts?status=open&limit=5`、`GET /llm/usage?group_by=day,provider`、`GET /runs?limit=5`；SSE 使用 `/notifications/stream`。
+- **API**：`GET /pipeline/runs?date=today`、`GET /approvals?status=pending`（通知流的 snapshot 提供计数）、`GET /ops/kill-switch`、`GET /paper/paper-main/reconciliation`、`GET /paper/paper-main/nav?from=`、`GET /alerts?status=open&limit=5`、`GET /llm/usage?group_by=day,provider`、`GET /runs?limit=5`；SSE 使用 `/notifications/stream`。
 - **组件**：`PipelineCard`（每一步一个 chip：✓、✗、⟳、—，失败时显示 error 摘要）、`PendingCard`、`NavChart`（mini 尺寸）、`AlertsCard`、`SpendCard`（`SpendBars` 加上 markLine 表示每日上限）。
 - **状态**：
   - 非交易日时，流水线卡片显示“今日非交易日”；
@@ -412,7 +447,7 @@ export function useRunEvents(runId: string): RunEventsState {
 - 事件字段以后端 `core/events.py`（即 agents.md §0.3）为准；节点名取外层信封的 `node`，细分类取 `payload.kind`。
 - 上方是**节点泳道**（`LaneOverview`）：用 ECharts custom series 画甘特图，每个节点一行，每次 node_start 到 node_end 画一段（`node_start.resumed=true` 时在段首画一个恢复标记），并在上面标出 interrupt、guardrail 和 error 的位置。点击某一段，下方列表会滚动到对应位置。
 - 下方是**垂直时间线**（`EventList`），用 TanStack Virtual 做虚拟滚动：
-  - `node_start` 和 `node_end` 作为分组标题，组内缩进显示 llm、tool 和 guardrail 事件；`node_end` 显示 `duration_ms` 和 `updates`（更新的 state 字段名）；`kind="route"` 时额外显示 `route` 和 `rule`（例如“R3 → gate_holdout”）；
+  - `node_start` 和 `node_end` 作为分组标题，组内缩进显示 llm、tool 和 guardrail 事件；`node_end` 显示 `duration_ms` 和 `updates`（更新的 state 字段名）；`kind="route"` 时额外显示 `route` 和 `rule`（例如“R1 → gate_holdout”）；
   - 每行右侧的 ▸ 可以展开，看到原始 `payload` JSON；
   - `llm` 行按 `payload.kind` 区分（字段见 llm-router.md §10.2）：`call` 显示 role、provider 和 model、`tokens.hit`/`tokens.miss`（输入中缓存命中和未命中的部分）、`tokens.out`、`tokens.reasoning`、`cost_usd`、`latency_ms`、`cache`（hit/miss/off）；`retry` 显示 reason 和 attempt；`fallback` 用橙色 chip 显示“回退”；`budget_warn` 显示 run_spent / limit；
   - `tool` 行显示 `tool`、`ok`、`duration_ms` 和 `warnings`；`counted_trial=true` 时显示 `计入 trial` 徽标和当前预算（预算取自最新的 `status` 事件）；`trial_id` 可以点击跳到 Trials tab 并高亮对应行；
@@ -475,7 +510,7 @@ export function useRunEvents(runId: string): RunEventsState {
 │                         │ └────────────────────────────────────────────────────────────────────┘ │
 │                         │ ┌ 候选 #42 ☐ 选择 ────────────────────── 证据 IS ─┐┌ 候选 #57 ─── ⛔ 硬性否决 ┐│
 │                         │ │ -ts_std(ret, 20)                                ││ rank(volume)/…          ││
-│                         │ │ 假设：低波动溢价（彩票偏好）  family low_vol  符号 + ││ ⛔ 前视检测失败           ││
+│                         │ │ 假设：低波动溢价（彩票偏好）  family volatility  符号 + ││ ⛔ 前视检测失败           ││
 │                         │ │ IC 0.031 · ICIR 0.52 · t 3.10 · p 0.002         ││ ⛔ 与 mom_12_1 相关 0.82  ││
 │                         │ │ 前半 0.034 / 后半 0.027 · 覆盖 93% · 换手 38%     ││   > 0.7                 ││
 │                         │ │ Holm p 0.018 ✓  BH q 0.011 ✓  （全局 N=1,287）   ││ 该候选不能被选中          ││
@@ -596,7 +631,7 @@ export function useRunEvents(runId: string): RunEventsState {
 ├ NAV vs 基准（IS 与 HOLDOUT 之间画分界竖线，embargo 区间用灰色带标出）─────────────────┤
 ├ 回撤（面积图，跌色）──────────────────────────────────────────────────────────────┤
 ├ 分层收益 Q1..Q5（按正负着色）──────────┬ 成本拆解（水平堆叠条：佣金 · 印花税 · 滑点）────┤
-├ manifest：git e1e1819 · 代码指纹 · 快照 b3:9f2c… · 模型 · 缓存键（每项都带复制按钮）────┤
+├ manifest：git e1e1819 · 代码指纹 · 快照 sha256:9f2c… · 模型 · 缓存键（每项都带复制按钮）──┤
 ```
 
 - **API**：`GET /backtests/{id}`。如果响应中 `downsampled: true`，在图表角落标注“周频降采样”。
@@ -810,9 +845,9 @@ server {
   listen 80;
   root /usr/share/nginx/html;
 
-  # SPA 路由回退
-  location / { try_files $uri /index.html; add_header Cache-Control "no-cache"; }
-  location /assets/ { add_header Cache-Control "public, max-age=31536000, immutable"; }
+  # SPA 路由回退（各含 add_header 的 location 均显式 include snippets/security-headers.conf，防止覆盖丢弃安全头）
+  location / { try_files $uri /index.html; include snippets/security-headers.conf; add_header Cache-Control "no-cache"; }
+  location /assets/ { include snippets/security-headers.conf; add_header Cache-Control "public, max-age=31536000, immutable"; }
 
   # SSE：两个事件流单独配置
   location ~ ^/api/v1/(runs/[^/]+/events|notifications/stream)$ {
@@ -828,6 +863,7 @@ server {
     proxy_read_timeout 1h;                   # 远大于 15 秒的心跳间隔
     proxy_send_timeout 1h;
     chunked_transfer_encoding on;
+    include snippets/security-headers.conf;
     add_header X-Accel-Buffering no;
   }
 
@@ -846,13 +882,12 @@ server {
   # 观测端点不对外暴露（Prometheus 在内网直接抓取 api:8000/metrics）
   location ~ ^/(api/v1/)?metrics$ { deny all; }
 
-  add_header X-Content-Type-Options nosniff always;
-  add_header Referrer-Policy same-origin always;
-  add_header Content-Security-Policy "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'" always;
+  include snippets/security-headers.conf;
 }
 ```
 
-注意：nginx 中，一旦某个 location 里写了 `add_header`，就不会再继承 server 级别的 `add_header`。如果需要安全头在所有 location 都生效，要在各 location 中重复声明，或者改用 `include snippets/security-headers.conf`。
+`snippets/security-headers.conf` 集中放置三个安全头：
+`X-Content-Type-Options: nosniff`、`Referrer-Policy: same-origin`、`Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'`（均带 `always`），避免在任何带 `add_header` 的 location 中丢失安全头。
 
 ---
 

@@ -1,7 +1,7 @@
 # Postgres 数据模型详细设计
 
 > 状态：**草案，待评审** · 对应 spec：§5.6（持久化）、§2（核心概念）、§5.3（护栏 2/3/4）、§5.7（SSE、Worker、Scheduler、Auth）、§7（可靠、可复现）、§8（诚实性）
-> 最后更新：2026-11-08（已对齐 spec v1.3.1）
+> 最后更新：2026-12-10（已对齐 spec v1.3.2）
 > 相关：ADR-0001（只用 Postgres）、`api.md` §1.5/§3/§4/§9（本文回填了它列出的扩展项）、`tools-and-mcp.md` §2.2/§4（TrialLedger、预算、G3/G4）、`agents.md` §1.2/§5（gate、thread）、`llm-router.md` §9（llm_calls）、`quant-core.md` §4.6/§12.1（快照、样本切分）。
 > 标注：⊕ = spec §5.6 未列出、本文增补。
 
@@ -11,7 +11,7 @@
 
 - **Postgres 16**。扩展：`pgcrypto`（`digest()`，审计哈希）、`citext`（用户名）。
 - **Schema**：业务表在 `ap`，LangGraph checkpoint 在 `lg`（§7）。应用连接 `search_path = ap, public`。
-- **主键**（与 api.md §2 一致）：`run_<ULID>`、`apv_<ULID>`、`bt_<ULID>`、`snap_<ULID>`、`usr_<ULID>`、`sv_<ULID>` ⊕、`pr_<ULID>` ⊕ 为 `text`；trials、factors、jobs、agent_events、audit_log 等高频表用 `bigint GENERATED ALWAYS AS IDENTITY`。
+- **主键**（与 api.md §2、architecture.md §7.6 一致）：`run_<ULID>`、`apv_<ULID>`、`bt_<ULID>`、`snap_<ULID>`、`usr_<ULID>`、`sv_<ULID>`、`pl_<ULID>` 为 `text`；trials、factors、jobs、agent_events、audit_log 等高频表用 `bigint GENERATED ALWAYS AS IDENTITY`。
 - **时间**：一律 `timestamptz`（UTC 存储）；交易日用 `date`（Asia/Shanghai 口径）。金额 `numeric(18,2)`，价格 `numeric(12,4)`，LLM 美元 `numeric(12,6)`，统计量 `double precision`。
 - **枚举**：用 Postgres `ENUM`，新增取值只能 `ALTER TYPE … ADD VALUE`（Alembic 中单独一个 revision，不能在事务里与使用它的语句混写）。
 - **会话变量**：业务事务开头 `SET LOCAL ap.actor = 'usr_…'`、`ap.request_id`、`ap.reason`、`ap.approval_id`，供 trigger 写 `factor_events`、`audit_log` 时读取（`current_setting('ap.actor', true)`）。
@@ -355,10 +355,11 @@ CREATE TABLE trials (
   CHECK (p_value IS NULL OR p_value BETWEEN 0 AND 1)
 );
 CREATE INDEX trials_run ON trials (run_id, id);
--- IS 指标复用（查重）键：(canonical_hash, snapshot_id, split_id, horizon, sample_every)
-CREATE INDEX trials_dedup ON trials (canonical_hash, snapshot_id, split_id, horizon, sample_every) WHERE "window" = 'IS';
+-- IS 指标复用（查重）键：(canonical_hash, snapshot_id, split_id, horizon, sample_every)，仅限 factor.evaluate
+CREATE INDEX trials_dedup ON trials (canonical_hash, snapshot_id, split_id, horizon, sample_every)
+  WHERE "window" = 'IS' AND tool = 'factor.evaluate';
 CREATE INDEX trials_is_window ON trials (id) WHERE "window" = 'IS';           -- N 与 watermark 查询
-CREATE INDEX trials_created_day ON trials (((created_at AT TIME ZONE 'Asia/Shanghai')::date));
+CREATE INDEX trials_created_at ON trials (created_at);                        -- 日上限按 Asia/Shanghai 当日转 UTC 半开区间 [day_start_utc, day_end_utc) 查询（AT TIME ZONE 非 IMMUTABLE，不可建表达式索引）
 CREATE INDEX trials_actor_day ON trials (api_key_id, created_at) WHERE api_key_id IS NOT NULL;
 -- G3：同一 holdout 窗口（与 split 版本一一对应）下，同一 hash 的 holdout.evaluate 只能出现一次（全局，跨 run）
 -- spec v1.3：只约束 tool='holdout.evaluate'；backtest.run / cli_backtest / paper_replay 的 HOLDOUT 行靠 idempotency_key 去重
@@ -387,7 +388,7 @@ CREATE TABLE hypothesis_trials (
 | 来源 | `tool` | 格式 |
 |---|---|---|
 | 研究图 evaluate | `factor.evaluate` | `run:{run_id}:eval:{canonical_hash}:{split_id}:{horizon}:{sample_every}` |
-| 研究图 backtest | `backtest.run` | `run:{run_id}:bt:{canonical_hash}:{window}` |
+| 研究图 backtest | `backtest.run` | `run:{run_id}:bt:{canonical_hash}:{window}:{method}:{top_n}:{n_quantiles}` |
 | holdout | `holdout.evaluate` | `run:{run_id}:ho:{canonical_hash}` |
 | CLI 封存回测 | `cli_backtest` | `cli:{user_id}:{config_hash}:{from}:{to}` |
 | 封存回放 | `paper_replay` | `replay:{user_id}:{strategy_version}:{from}:{to}` |
@@ -481,7 +482,7 @@ CREATE TABLE approvals (
   decided_by                  text,                                -- usr_… | 'system:expiry' | 'system:cancel'（run 被取消，spec v1.3.1）；API 输出时用户为 {id, display_name}，系统为字符串
   decided_at                  timestamptz,
   self_approved               boolean,
-  expires_at                  timestamptz,                         -- requested_at + approval.ttl_hours（默认 168）。唯一来源是 app_settings 的 approval.ttl_hours（spec v1.3.1）：
+  expires_at                  timestamptz NOT NULL,                -- requested_at + approval.ttl_hours（默认 168）。唯一来源是 app_settings 的 approval.ttl_hours（spec v1.3.1）：
                                                                    --   run 类审批（holdout/register）取创建 run 时复制进 cfg 的快照值；
                                                                    --   非 run 类审批（promote/retire/ops_action）在创建审批时读取 app_settings 当前值并写入 expires_at
   version                     integer NOT NULL DEFAULT 1,
@@ -506,7 +507,7 @@ CREATE TABLE approvals (
 CREATE UNIQUE INDEX approvals_gate_once ON approvals (subject_run_id, gate, round) WHERE kind IN ('holdout', 'register');
 CREATE UNIQUE INDEX approvals_factor_pending ON approvals (subject_factor_id, kind)
   WHERE kind IN ('promote', 'retire') AND status = 'pending';
-CREATE UNIQUE INDEX approvals_ops_once ON approvals (fingerprint) WHERE kind = 'ops_action';
+CREATE UNIQUE INDEX approvals_ops_once ON approvals (fingerprint) WHERE kind = 'ops_action' AND status = 'pending';
 CREATE INDEX approvals_pending ON approvals (kind, requested_at) WHERE status = 'pending';
 CREATE INDEX approvals_expiry ON approvals (expires_at) WHERE status = 'pending';
 
@@ -539,8 +540,8 @@ BEGIN
      OR NEW.subject_id <> OLD.subject_id OR NEW.requested_by <> OLD.requested_by THEN
     RAISE EXCEPTION 'approvals: payload/subject are immutable' USING ERRCODE = 'check_violation';
   END IF;
-  IF OLD.status <> 'pending' AND NEW.status IS DISTINCT FROM OLD.status THEN
-    RAISE EXCEPTION 'approvals: % is terminal', OLD.status USING ERRCODE = 'check_violation';
+  IF OLD.status <> 'pending' THEN
+    RAISE EXCEPTION 'approvals: % is terminal and immutable', OLD.status USING ERRCODE = 'check_violation';
   END IF;
   IF NEW.status <> OLD.status THEN NEW.version := OLD.version + 1; END IF;
   RETURN NEW;
@@ -708,7 +709,7 @@ CREATE TABLE llm_calls (                               -- 字段与 llm-router.m
   CHECK (NOT cache_hit OR cost_usd = 0)
 );
 CREATE INDEX llm_calls_run ON llm_calls (run_id, id);
-CREATE INDEX llm_calls_day ON llm_calls (((ts_start AT TIME ZONE 'Asia/Shanghai')::date), provider);
+CREATE INDEX llm_calls_ts ON llm_calls (ts_start, provider);           -- 按 Asia/Shanghai 当日转 UTC 半开区间查询（AT TIME ZONE 非 IMMUTABLE）
 
 CREATE TABLE llm_cache (
   key            char(64) PRIMARY KEY,                 -- sha256(provider, model, messages, schema, params, prompt_version)
@@ -724,15 +725,28 @@ CREATE TABLE llm_cache (
   last_hit_at    timestamptz
 );
 
-CREATE TABLE llm_reservations (                        -- ⊕ llm-router.md §9.3
+CREATE TABLE llm_reservations (                        -- llm-router.md §9.3
   id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   run_id     text REFERENCES research_runs(id),
   day        date NOT NULL,
   est_usd    numeric(12,6) NOT NULL,
   pool       text NOT NULL,
-  created_at timestamptz NOT NULL DEFAULT now()
+  created_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz NOT NULL                      -- now() + timeout_s + 60s，防止 worker 被 SIGKILL 后永久占预算
 );
-CREATE INDEX llm_reservations_day ON llm_reservations (day);
+CREATE INDEX llm_reservations_day ON llm_reservations (day, expires_at);
+
+CREATE TABLE trial_reservations (                      -- tools-and-mcp.md G2：避免跨 30–120s 计算持锁或 TOCTOU
+  id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  run_id     text NOT NULL REFERENCES research_runs(id),
+  api_key_id text REFERENCES api_keys(id),
+  day        date NOT NULL,                            -- Asia/Shanghai 自然日
+  n          integer NOT NULL CHECK (n > 0),
+  pool       text NOT NULL DEFAULT 'explore' CHECK (pool IN ('explore', 'post_gate')),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz NOT NULL                      -- now() + tool_timeout_s + 60s，append/release 时删除，超时由 reaper 清理
+);
+CREATE INDEX trial_reservations_day ON trial_reservations (day, expires_at);
 
 CREATE TABLE jobs (                                    -- api.md §4.1
   id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -779,7 +793,7 @@ CREATE TABLE paper_accounts (
 );
 
 CREATE TABLE pipeline_runs (
-  id                  text PRIMARY KEY CHECK (id LIKE 'pr\_%'),
+  id                  text PRIMARY KEY CHECK (id LIKE 'pl\_%'),
   account_id          text NOT NULL REFERENCES paper_accounts(id),
   trade_date          date NOT NULL,
   mode                text NOT NULL CHECK (mode IN ('forward', 'replay')),
@@ -857,7 +871,8 @@ CREATE TABLE positions_daily (
   close_price  numeric(12,4),                          -- 不复权收盘（估值）
   market_value numeric(18,2),
   realized_pnl numeric(18,2) NOT NULL DEFAULT 0,
-  PRIMARY KEY (account_id, trade_date, symbol)
+  PRIMARY KEY (account_id, trade_date, symbol),        -- A 股纯多头口径；若 M7 接 CTP 双向持仓则扩展 PK 加入 direction
+  CHECK (volume >= 0 AND yd_volume >= 0 AND yd_volume <= volume)
 );
 
 CREATE TABLE nav_daily (
@@ -893,7 +908,7 @@ CREATE TABLE kill_switch_state (                       -- ⊕ api.md §2.7、qua
 );
 ```
 
-解除 kill-switch：只能由 `services.ops.release_kill_switch(approval_id)`（ap_app）执行，前置条件是 `approvals(kind=ops_action, action=release_kill_switch, status=approved, decided_by` 为 admin`)` 且最近一次 `nav_daily.reconciled = true`。该审批只能由 admin 通过 `POST /ops/kill-switch/release-request` 发起，不在 Agent 的 ops_action 白名单内。Agent 与 ap_tools 角色对 `kill_switch_state` 只有 INSERT/`UPDATE (engaged=true)` 的权限（通过 `SECURITY DEFINER` 函数 `ap.engage_kill_switch(scope, reason, by)`），不能置为 false。
+解除 kill-switch：只能由 `services.ops.release_kill_switch(approval_id)`（ap_app）执行，前置条件是 `approvals(kind=ops_action, action=release_kill_switch, status=approved, decided_by` 为 admin`)` 且最近一次 `nav_daily.reconciled = true`。该审批只能由 admin 通过 `POST /ops/kill-switch/release-request` 发起，不在 Agent 的 ops_action 白名单内。权限收紧：`REVOKE INSERT, UPDATE, DELETE ON kill_switch_state FROM ap_tools`，只授予 `GRANT EXECUTE ON FUNCTION ap.engage_kill_switch(text, text, text) TO ap_tools`（`SECURITY DEFINER`，只能将 `engaged` 置为 true，不能置为 false）。
 
 ### 2.10 告警、日报、审计
 
@@ -1019,9 +1034,11 @@ BEGIN
                                      ('approved','production'), ('approved','retired'), ('production','retired'));
   IF NOT ok THEN RAISE EXCEPTION 'factors: illegal transition % -> %', OLD.status, NEW.status; END IF;
   -- nullif：连接复用时，同一 session 用过 SET LOCAL 的 GUC 在事务结束后读到 '' 而不是 NULL
-  IF NEW.status IN ('approved','production','retired','rejected') AND OLD.kind = 'dsl'
+  -- candidate -> retired 为放弃草稿候选，无需审批；其余终态/上线/下线迁移（含 builtin 下线）一律要求 ap.approval_id
+  IF (NEW.status IN ('approved','production','rejected')
+      OR (NEW.status = 'retired' AND OLD.status IN ('approved','production')))
      AND nullif(current_setting('ap.approval_id', true), '') IS NULL THEN
-    RAISE EXCEPTION 'factors: % requires ap.approval_id', NEW.status;
+    RAISE EXCEPTION 'factors: % -> % requires ap.approval_id', OLD.status, NEW.status;
   END IF;
   NEW.version := OLD.version + 1; NEW.updated_at := now();
   INSERT INTO ap.factor_events (factor_id, event, from_status, to_status, approval_id, actor, reason)
@@ -1067,7 +1084,7 @@ stateDiagram-v2
   running --> queued: 可重试失败（退避）/ reaper 回收 / 优雅退出（attempts − 1）
   running --> dead: attempts ≥ max_attempts 或不可重试错误
   queued --> cancelled: run 被取消
-  dead --> queued: admin 重试（attempts 清零）
+  dead --> queued: admin 重试（attempts 清零、finished_at 置 NULL）
 ```
 
 ### 3.5 orders.status（沿用 mini_trader OMS）
@@ -1114,18 +1131,22 @@ REVOKE UPDATE, DELETE, TRUNCATE ON trials FROM ap_app, ap_tools, ap_readonly;
 写入路径（PgLedger，tools-and-mcp.md §2.2）：
 
 ```sql
--- reserve()：run 级预算原子扣减
+-- reserve()：在独立短事务内完成，不跨 30–120s 的 Python 计算持锁
+-- 1) run 级预算原子扣减（explore 池受 max_trials 约束；post_gate 池跳过 max_trials 检查）
 UPDATE research_runs SET trials_used = trials_used + :n, updated_at = now()
 WHERE id = :run AND trials_used + :n <= max_trials RETURNING trials_used;      -- 无返回行 → E_BUDGET_TRIALS
--- 项目日上限（Asia/Shanghai 自然日）
+-- 2) 项目日上限与 API key 日上限（Asia/Shanghai 自然日 → UTC 半开区间 [day_start_utc, day_end_utc)）
 SELECT pg_advisory_xact_lock(hashtext('trial_cap:' || :day));
-SELECT count(*) FROM trials WHERE (created_at AT TIME ZONE 'Asia/Shanghai')::date = :day;   -- ≥ cap → E_BUDGET_DAILY
--- append()：幂等
+SELECT (SELECT count(*) FROM trials WHERE created_at >= :day_start_utc AND created_at < :day_end_utc)
+     + (SELECT coalesce(sum(n), 0) FROM trial_reservations WHERE day = :day AND expires_at > now());   -- + :n > cap → E_BUDGET_DAILY
+INSERT INTO trial_reservations (run_id, api_key_id, day, n, pool, expires_at)
+VALUES (:run, :api_key_id, :day, :n, :pool, now() + :ttl) RETURNING id;
+-- append()：幂等写入 trials，同一事务内 DELETE FROM trial_reservations WHERE id = :res_id
 INSERT INTO trials (…, idempotency_key) VALUES (…)
 ON CONFLICT (idempotency_key) DO NOTHING RETURNING id;   -- 无返回行时 SELECT … WHERE idempotency_key = :k，原样返回第一次的结果（spec v1.3：复用，不新建）
 ```
 
-`release()` 只在未接触数据时调用：`UPDATE research_runs SET trials_used = trials_used - :n`（research_runs 不是只追加表）。
+`release()` 只在未接触数据时调用：同一事务内删除 `trial_reservations` 行并回退 `research_runs.trials_used = trials_used - :n`（`research_runs` 不是只追加表）。worker 异常崩溃未调用 `append/release` 时，过期预留（`expires_at <= now()`）自动失效并由 reaper 清理。
 
 ### 4.2 全局 N 的口径
 
@@ -1143,7 +1164,7 @@ ON CONFLICT (idempotency_key) DO NOTHING RETURNING id;   -- 无返回行时 SELE
 ```sql
 CREATE VIEW ap.ledger_is AS
   SELECT id, run_id, tool, status, coalesce(p_value, 1.0) AS p, sr, n_periods, skew, kurt
-  FROM ap.trials WHERE "window" = 'IS';
+  FROM ap.trials WHERE "window" = 'IS' AND tool IN ('factor.evaluate', 'backtest.run');
 
 -- stats.correct：N 与 SR 方差
 SELECT count(*) AS n,
@@ -1201,21 +1222,21 @@ WITH c AS (
   SELECT chain_seq, prev_hash, hash,
          lag(hash) OVER (ORDER BY chain_seq)      AS expected_prev,
          lag(chain_seq) OVER (ORDER BY chain_seq) AS prev_seq,
-         digest(prev_hash || ap.audit_payload(a), 'sha256') AS recomputed
+         public.digest(prev_hash || ap.audit_payload(a), 'sha256') AS recomputed
   FROM ap.audit_log a
 )
 SELECT chain_seq,
        CASE WHEN hash <> recomputed THEN 'hash_mismatch'
-            WHEN prev_hash <> coalesce(expected_prev, '\x00…00'::bytea) THEN 'broken_link'
-            WHEN prev_seq IS NOT NULL AND chain_seq <> prev_seq + 1 THEN 'gap' END AS problem
+            WHEN coalesce(prev_seq, 0) + 1 <> chain_seq THEN 'gap'
+            WHEN prev_hash <> coalesce(expected_prev, '\x0000000000000000000000000000000000000000000000000000000000000000'::bytea) THEN 'broken_link' END AS problem
 FROM c
 WHERE hash <> recomputed
+   OR coalesce(prev_seq, 0) + 1 <> chain_seq
    OR prev_hash <> coalesce(expected_prev, '\x0000000000000000000000000000000000000000000000000000000000000000'::bytea)
-   OR (prev_seq IS NOT NULL AND chain_seq <> prev_seq + 1)
 ORDER BY chain_seq LIMIT 100;
 ```
 
-增量校验：从最近一个 `audit_anchors` 开始，只校验之后的条目，并比对锚点哈希。
+增量校验：从最近一个 `audit_anchors(anchor_seq, anchor_hash)` 开始扫描 `chain_seq >= anchor_seq`，对 `chain_seq = anchor_seq` 仅校验 `hash = anchor_hash AND hash = recomputed`（跳过 `prev_hash`/`gap` 判定，避免 `lag()` 为 NULL 误报），对其后各行按上表规则校验。
 
 **锚点**：每天 00:05 把链头 `(chain_seq, hash)` 写入 `audit_anchors`，同时追加到库外文件 `outputs/audit/anchors.log`（并打印进日报附录）。只有库内哈希链时，拥有超级用户权限的人可以重算整条链；库外锚点让这种篡改可以被发现。
 
@@ -1236,7 +1257,7 @@ RETURNING id;
 NOTIFY jobs_new;
 ```
 
-unique_key 格式以 api.md §4.3 为准：`research.start:{run_id}`、`research.resume:{approval_id}`、`data.update:{date}`、`pipeline.daily:{date}`、`monitor.daily:{date}`、`eval.run:{suite}:{uuid}`（spec §5.7 写的 `kind:date` 是它的一般形式）。
+unique_key 格式以 api.md §4.3 为准：`research.start:{run_id}`、`research.resume:{approval_id}`、`data.update:{date}`、`pipeline.daily:{date}`、`monitor.daily:{date}`、`eval.run:{suite}:{uuid}`；人工强制重跑用 `{kind}:{date}:force:{ulid}`，ops 审批触发的重跑用 `{kind}:{date}:ops:{approval_id}`，replay 回放用 `pipeline.replay:{sv_id}:{from}:{to}`，避免与当日已成功的 `forward` 任务冲突。
 
 **领取**（与 api.md 完全一致）：
 

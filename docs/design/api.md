@@ -1,6 +1,6 @@
 # AlphaPilot 服务层详细设计：API · Worker · Scheduler · CLI
 
-> **状态**：草案（待评审）· **对应 spec 章节**：§2、§5.6、§5.7、§6、§7、§8（主文档 `docs/superpowers/specs/2026-11-08-alphapilot-design.md`）· **最后更新**：2026-11-08（已对齐 spec v1.3.1）
+> **状态**：草案（待评审）· **对应 spec 章节**：§2、§5.6、§5.7、§6、§7、§8（主文档 `docs/superpowers/specs/2026-11-08-alphapilot-design.md`）· **最后更新**：2026-12-10（已对齐 spec v1.3.2）
 >
 > 本文是 spec §5.7 的展开。冲突时以 spec 为准。标记 **⊕** 的端点、字段或表是本文**新增的扩展**，spec 里没有列出，需要回填到 spec 和 `data-model.md`。
 
@@ -41,13 +41,13 @@ flowchart LR
 
 | 通道 | 凭据 | 载体 | 说明 |
 |---|---|---|---|
-| Web | JWT access token（有效期 1h）和 refresh token（有效期 7d） | httpOnly cookie：`ap_at`（Path=/api），`ap_rt`（Path=/api/v1/auth） | `Secure; SameSite=Lax`；开发环境允许关闭 Secure |
+| Web | JWT access token（有效期 1h）和 refresh token（有效期 7d） | httpOnly cookie：`ap_at`（Path=/api），`ap_rt`（Path=/api/v1/auth） | `Secure; SameSite=Lax`；由 `AP_COOKIE_SECURE` 控制（prod 强制 true，本地 HTTP 开发可设为 0） |
 | CLI / MCP http | API Key，格式为 `ap_<prefix8>_<secret32>` | `X-API-Key` 请求头 | 库里只存 `sha256(secret)` 和 prefix；明文只在创建时返回一次 |
 
-- **JWT**：算法 HS256；claims 包括 `sub`（user_id）、`role`、`iat`、`exp`、`jti`、`ver`（用户的 token_version，改密码或禁用用户时加 1，旧 token 全部失效）。
+- **JWT**：算法 HS256；claims 包括 `sub`（user_id）、`role`、`iat`、`exp`、`jti`、`ver`（用户的 token_version，改密码或禁用用户时加 1，旧 token 全部失效）。`POST /auth/logout` 与 `POST /auth/refresh` 把旧 `jti` 写入 `revoked_tokens`（access token 校验同时核对 `ver` 与 `revoked_tokens`；scheduler 每日运行 `token_gc` 清理已过期条目）。
 - **密钥轮换**（spec §7）：环境变量 `AP_JWT_KEYS` 是一个 JSON 列表 `[{"kid":"k2","secret":"..."},{"kid":"k1",...}]`。签发用第一个，校验时接受全部；header 中带 `kid`。轮换步骤：把新密钥插到列表最前面 → 部署 → 等 7 天 → 删除旧密钥。
-- **CSRF**：cookie 认证下，所有非 GET 请求使用 double-submit 校验。登录时下发一个可读的 cookie `ap_csrf`，前端把它的值放进 `X-CSRF-Token` 请求头。用 API Key 认证的请求不做这项校验。
-- **主体（Principal）**：`{user_id, role, channel: "web"|"api_key", api_key_id?, scopes}`。API Key 的角色**不能高于**所属用户的角色；可选 scope `holdout:read` 默认关闭（见 §2.3）。
+- **CSRF**：cookie 认证下，除 `POST /auth/login` 豁免外，所有非 GET 请求使用 double-submit 校验。登录与刷新时下发可读 cookie `ap_csrf`（**`Path=/; Max-Age=604800; SameSite=Lax`**，与 `ap_rt` 有效期一致，避免 SPA 读不到或 1h 后刷新报 403），前端把它的值放进 `X-CSRF-Token` 请求头。用 API Key 认证的请求不做这项校验。
+- **主体（Principal）**：`{user_id, role, channel: "web"|"api_key", api_key_id?, scopes}`。API Key 的角色**不能高于**所属用户的角色；可选 scope `holdout:read` 默认关闭（见 §2.3），且 **MCP server 鉴权时强制拒绝携带 `holdout:read` 的 API Key**（spec §5.7）。
 
 ### 1.2 RBAC
 
@@ -129,10 +129,10 @@ Content-Type: application/problem+json
 ### 1.5 幂等：`Idempotency-Key`
 
 - 适用于：`POST /runs`、`POST /approvals/{id}/decision`、`POST /factors/{id}/promote|retire`、`POST /admin/jobs`、`POST /ops/kill-switch/*`、`POST /me/api-keys`。
-- 存储在 ⊕ `idempotency_keys` 表，字段为 `(principal_id, key)` 主键、`method`、`path`、`request_hash`、`status`（`in_progress`/`done`）、`response_status`、`response_body`、`created_at`，保留 24 小时，由 scheduler 清理。
-- 处理流程：
-  1. 在业务事务内 `INSERT ... ON CONFLICT DO NOTHING`。
-  2. 冲突时：如果 `request_hash` 不同，返回 422 `idempotency-key-reused`；如果状态是 `in_progress`，返回 409；如果是 `done`，原样重放存下来的响应，并加响应头 `Idempotent-Replayed: true`。
+- 存储在 `idempotency_keys` 表，字段为 `(principal_id, key)` 主键、`method`、`path`、`request_hash`、`response_status`、`response_body`、`created_at`，保留 24 小时，由 scheduler 清理。
+- 处理流程（单事务串行化）：
+  1. 在业务事务开头 `INSERT INTO idempotency_keys (..., response_status, response_body) ... ON CONFLICT DO NOTHING`（利用 Postgres 唯一索引行锁自然串行化并发重复请求，直到首个事务提交或回滚；业务完成前在同一事务内回填 `response_status`/`response_body`）。
+  2. 冲突时（说明首个事务已提交）：若 `request_hash` 不同，返回 422 `idempotency-key-reused`；否则原样重放已存响应，并加响应头 `Idempotent-Replayed: true`（如改用独立预事务占位 `in_progress` 并带超时，则冲突且仍 `in_progress` 时返回 409 `idempotency-in-progress`）。
 - 不带 Key 的创建请求仍然可以执行（CLI 会自动生成一个 UUIDv7 作为 Key）。
 
 ### 1.6 版本、限流与追踪
@@ -205,7 +205,7 @@ class RunCreate(BaseModel):
   "created_by": {"id": "usr_01...", "display_name": "perlou"},
   "created_at": "2026-11-08T08:00:00Z", "started_at": "...", "finished_at": null,
   "thread_id": "run_01JC9Z...",
-  "snapshot": {"id": "snap_01...", "content_hash": "b3:9f2c...", "is_synthetic": false,
+  "snapshot": {"id": "snap_01...", "content_hash": "sha256:9f2c...", "is_synthetic": false,
                "date_range": ["2018-01-02", "2025-02-28"], "known_biases": ["survivorship:current_constituents"]},
   "splits": {"split_id": "qtc09", "is": ["2019-07-01","2022-12-31"], "embargo_days": 0, "holdout": ["2023-01-01","2025-02-14"],
              "data_end": "2025-02-28", "holdout_window_id": "ho:2023-01-01:2025-02-14"},
@@ -216,7 +216,7 @@ class RunCreate(BaseModel):
   "counts": {"hypotheses": 3, "trials": 9, "candidates": 2, "guardrail_events": 1},
   "pending_approval_id": "apv_01JCA...",
   "report_available": false, "backtest_ids": [],
-  "cancel_requested": false, "version": 7
+  "cancel_requested": false, "cancelled_by": null, "cancelled_at": null, "version": 7
 }
 ```
 
@@ -283,19 +283,19 @@ worker 落实 `cancel_requested` 时（节点边界，或图走到 interrupt 时
   "requested_by": {"id": "usr_01...", "display_name": "perlou"},
   "requested_at": "...", "expires_at": "2026-11-15T08:00:00Z",
   "payload": {
-    "gate": "holdout", "interrupt_id": "9c1e...", "holdout_limit": 2,
+    "gate": "holdout", "holdout_limit": 2,
     "snapshot": {"id": "snap_01...", "is_synthetic": false, "known_biases": ["..."]},
     "contamination": {"holdout_end": "2025-02-14", "max_knowledge_cutoff": "2026-10-17",
                       "expected_evidence_level": "PSEUDO_OOS", "label": "full"},
     "candidates": [{
-      "candidate_key": "a1b2c3d4e5f6", "trial_id": 42, "expr": "-ts_std(ret, 20)", "suggested_name": "low_vol_20d",
-      "hypothesis": {"statement": "...", "rationale": "...", "family": "low_vol", "expected_sign": 1},
+      "candidate_key": "a1b2c3d4e5f6", "trial_id": 42, "expr": "-ts_std(ret, 20)",
+      "hypothesis": {"statement": "...", "rationale": "...", "family": "volatility", "expected_sign": 1},
       "is_metrics": {"ic_mean": 0.031, "icir": 0.52, "t": 3.1, "p": 0.002, "ic_h1": 0.034,
                      "ic_h2": 0.027, "coverage": 0.93, "turnover": 0.38},
       "p_holm": 0.018, "q_bh": 0.011, "dsr": 0.97, "n_trials_global": 1287,
       "max_corr": {"value": 0.41, "with": "factor:mom_12_1"},
       "lookahead_ok": true, "evidence_level": "IS",
-      "hard_fail": [], "warnings": ["single_industry"], "critic_comment": "...",
+      "hard_fail": [], "warnings": ["single_industry"], "approvable": true, "critic_comment": "...",
       "selected": null
     }]
   },
@@ -325,9 +325,9 @@ X-CSRF-Token: ...
 ```python
 class DecisionIn(BaseModel):
     decision: Literal["approve", "reject"]
-    reason: str = Field(min_length=10, max_length=2000)    # 必填；去掉首尾空白后再判断长度
-    selected_candidate_keys: list[str] = []                 # 候选 key（canonical_hash 前 12 位）；holdout 批准时必填（非空），register 可选（默认取全部可审候选）
-    names: dict[str, str] | None = None                     # 只用于 register：key -> 因子名，需满足 ^[a-z][a-z0-9_]{2,40}$；缺省时取 registry.propose 的建议名，审批人可以改
+    reason: str = Field(min_length=10, max_length=2000)         # 必填；去掉首尾空白后再判断长度
+    selected_candidate_keys: list[str] | None = None            # 候选 key（canonical_hash 前 12 位）；holdout 批准时必填（非空），register 为 None 时默认取全部可审候选，显式传 [] 返回 422
+    names: dict[str, str] | None = None                         # 只用于 register：key -> 因子名，需满足 ^[a-z][a-z0-9_]{2,40}$；缺省时取 registry.propose 的建议名，审批人可以改
 ```
 
 - 存储状态：`approvals.status ∈ {pending, approved, rejected, expired}`；`decision=approve` 写 `approved`，`reject` 写 `rejected`。
@@ -367,7 +367,7 @@ sequenceDiagram
 
 1. **并发**：使用乐观锁。缺少 `If-Match` 时返回 428；版本不一致时返回 412，并附带 `current_version` 和 `current_status`。行锁加上 `WHERE version=$2` 保证只有一个决策成功。前端收到 412 后刷新卡片，提示“该审批已被他人更新”。
 2. **self_approved**：`decided_by == requested_by` 时为 true。gate 类审批的 requested_by 是 run.created_by；promote 和 retire 是发起人；Agent 发起的 ops_action 是 `agent:monitor`，不会触发 self_approved；`release_kill_switch` 的 requested_by 是发起的 admin。如果配置 `approval.allow_self=false`（默认 true，spec §12），返回 403 `self-approval-forbidden`。这个标记写入 ⊕ `approvals.self_approved` 列，同时出现在 audit `after` 字段中。
-3. **hard_fail**：只在 approve 时检查。holdout 检查所选候选，register 检查被登记的候选，promote 检查因子的来源 trial（来源 trial 必须在 ledger 中存在；直接 import 内核库得到的结果没有 trial，不能注册也不能 promote）。命中时返回 409，problem 中附 `hard_fail` 明细。reject 不受这项限制。
+3. **hard_fail 与事务 GUC**：只在 approve 时检查。holdout 检查所选候选的 `approval_items.hard_fail`；register 检查被登记候选的 `approval_items.hard_fail` 及 holdout 判定非 `reversed`；promote 检查因子的来源 trial（来源 trial 必须在 ledger 中存在；直接 import 内核库得到的结果没有 trial，不能注册也不能 promote）。命中时返回 409，problem 中附 `hard_fail` 明细。reject 不受这项限制。凡涉及 `factors.status` 迁移的事务（`decide`、`expire`、`cancel`），开头均先 `SET LOCAL ap.approval_id`、`ap.actor`、`ap.reason` 供 `factors_transition()` 触发器读取。
 4. **holdout 选择**：所选候选数必须在 1 到 `holdout_limit` 之间，并且全部属于 `payload.candidates`，否则返回 422。
 5. **审计**：`audit_log(actor=user, action="approval.decide", subject="approval:{id}", before={status, version}, after={status, decision, reason, selected, names, self_approved, version}, channel)`，`channel` 为 `web`、`api_key` 或 `cli_local`。哈希链追加时先用 `pg_advisory_xact_lock(hashtext('audit_log'))` 串行化，避免 prev_hash 竞争。
 
@@ -380,7 +380,7 @@ sequenceDiagram
 | register（来自 MCP `registry.propose`，interactive run，没有 thread；审批由 services 在 propose 时调用 `ensure_pending` 创建，是“只由 gate 节点创建”的唯一例外；每次 propose round 加 1） | 由 services 直接完成状态迁移，不投递 resume：在同一事务中调用 `registry.register` → `factors.approved`（名称取 `names` 或建议名），写 `factor_events`；未选中的候选改为 `rejected`（`register_rejected`） | 因子进入终态 `rejected`，写 `factor_events(register_rejected)`；rejected 不占用 live hash 唯一索引（索引排除 rejected 和 retired），以后可以重新 propose |
 | promote | 检查快照不是合成数据（否则 409），生成新的 `strategy_versions`（包含该因子，`approval_id` 指向本条审批），`factors.status=production`，写 `factor_events` | 因子保持 approved |
 | retire | 生成不含该因子的新 `strategy_versions`，`factors.status=retired` | 无 |
-| ops_action（Agent 白名单） | `pause_strategy`（设置 strategy_version.paused）、`reduce_gross`（写入下一次 pipeline 的覆盖参数）、`retire_factor`（改为创建一条 retire 审批）、`rerun_data_update`（投递强制模式的 `data.update`）、`rerun_pipeline`（投递强制模式的 `pipeline.daily`）、`no_action`（只记录） | 无 |
+| ops_action（Agent 白名单） | `pause_strategy`（设置 strategy_version.paused）、`reduce_gross`（写入下一次 pipeline 的覆盖参数）、`retire_factor`（改为创建一条 retire 审批）、`rerun_data_update`（投递强制模式的 `data.update`，`unique_key=data.update:{date}:ops:{approval_id}`）、`rerun_pipeline`（投递强制模式的 `pipeline.daily`，`unique_key=pipeline.daily:{date}:ops:{approval_id}`）、`no_action`（只记录） | 无 |
 | ops_action（`release_kill_switch`，admin 发起） | 最近一次对账必须是 ok，否则 409 `reconciliation-not-ok`；解除 kill-switch | 无 |
 
 **过期**：scheduler 每 10 分钟扫描一次，对每条 `expires_at < now()` 的 pending 审批调用 `services.approvals.expire(approval_id)`。TTL 只有一个来源：`app_settings` 中的 `approval.ttl_hours`（默认 168）。run 类审批（holdout、register）以创建 run 时复制进 cfg 的快照为准；非 run 类审批（promote、retire、ops_action）在创建审批时读取当前值，写入 `expires_at`（spec v1.3.1）。`expire` 依次执行：
@@ -422,7 +422,7 @@ interactive run（MCP 来源）没有 thread，过期时由 services 直接完�
 | `POST /alerts/{id}/ack` ⊕ | 写 `audit(alert.ack)` |
 | `GET /reports/daily` ⊕ | `Page[{date, faithfulness_passed}]` |
 | `GET /reports/daily/{date}` | `{date, markdown, refs[], faithfulness{passed, issues}, ops_approvals[ApprovalSummary]}` |
-| `GET /llm/usage?from=&to=&group_by=day,role,model` | `{total_usd, rows[{day, role, provider, model, calls, input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd, fallback_calls}], daily_cap_usd, today_usd}` |
+| `GET /llm/usage?from=&to=&group_by=day,role,model` | `group_by` 允许维度：`day`、`provider`、`role`、`model`（逗号分隔）；返回 `{total_usd, rows[{day?, provider?, role?, model?, calls, input_tokens, cached_tokens, output_tokens, reasoning_tokens, cost_usd, fallback_calls}], daily_cap_usd, today_usd}` |
 | `GET /snapshots` | `Page[{id, content_hash, date_range, is_synthetic, known_biases, created_at}]` |
 | `GET /settings/llm-routing` ⊕ | `configs/llm.yaml` 的有效配置（只读），包括角色链、thinking 设置和 knowledge_cutoff |
 
@@ -489,10 +489,10 @@ class Heartbeat(BaseModel):  ts: datetime; last_id: int
 
 **补发与结束**
 
-1. 连接后先发送 `status` 快照，然后执行 `SELECT * FROM agent_events WHERE run_id=$1 AND id>$last ORDER BY id LIMIT 500`，循环直到追上最新事件，再进入实时模式。
+1. **先订阅后补查（消除唤醒丢失竞态）**：连接建立后**先向 `EventHub` 注册订阅**，再读取当前 `status` 快照（信封为 `{"type":"status","run_id":...,"ts":...,"payload":{...}}`）并循环执行 `SELECT * FROM agent_events WHERE run_id=$1 AND id>$last ORDER BY id LIMIT 500` 补齐历史，最后进入实时消费循环；客户端按 `id <= last_id` 去重，保证订阅与补查之间提交的事件或终态通知绝不丢失。
 2. run 进入终态（completed、failed、cancelled）后，服务端发送最后一条 `status`，然后关闭连接。
-3. 如果客户端带着 `Last-Event-ID` 重连，而 run 已经是终态并且没有新事件，服务端返回 **204 No Content**。按 EventSource 规范，浏览器收到 204 后不会再重连。
-4. 心跳每 15 秒一次（`event: heartbeat`）。它也用于让 nginx 和中间代理保持连接活跃。
+3. 如果客户端带着 `Last-Event-ID` 重连，而 run 已经是终态并且没有新事件，服务端返回 **204 No Content**。按 EventSource 规范，浏览器收到 204 后不会再重连（前端若手动重连遇 CLOSED 需先查 `GET /runs/{id}` 确认是否终态）。
+4. 心跳每 15 秒一次（`event: heartbeat`，data 为平铺 JSON `{"ts":...,"last_id":...}`）。它也用于让 nginx 和中间代理保持连接活跃。
 
 ### 3.2 服务端实现
 
@@ -578,7 +578,7 @@ FROM next WHERE j.id = next.id RETURNING j.*;
 | 按 kind 的并发上限 | `research.*` 为 2，`eval.run` 为 1，`data.update`、`pipeline.daily`、`monitor.daily` 各为 1 | 后三种还会用 `pg_advisory_xact_lock(hashtext(kind))` 做跨进程串行 |
 | 超时（`asyncio.timeout`） | research.start/resume 30 分钟，data.update 20 分钟，pipeline.daily 15 分钟，monitor.daily 10 分钟，eval.run 60 分钟 | 超时按可重试失败处理 |
 | 心跳 | 每 10 秒 `UPDATE jobs SET heartbeat_at=now() WHERE id=$1 AND locked_by=$me` | 如果影响 0 行，说明租约已经丢失，立即取消该任务，不再写结果 |
-| Reaper | scheduler 每 30 秒运行 | 把 `running` 且 `heartbeat_at < now() - 心跳超时`（默认 60 秒）的 job 回收：未达上限的放回 queued 并退避，达到上限的设为 dead |
+| Reaper | scheduler 每 30 秒运行 | 把 `running` 且 `heartbeat_at < now() - 心跳超时`（默认 60 秒）的 job 回收：未达上限的放回 queued 并退避；达到上限的设为 dead，并执行与毒消息相同的收尾副作用（research 类 run 设为 `failed`、写 `agent_events(error)`、生成 P2 告警、`NOTIFY notifications`），同时清理已过期的 `llm_reservations`/`trial_reservations` 与长时间失活的 interactive run |
 | 重试退避 | `run_after = now() + min(30s · 2^(attempts-1), 10min) + jitter(0–20%)` | 共重试 3 次 |
 | 不可重试的错误 | `ValidationError`、`GuardrailError`（出现在 handler 层时）、`SyntheticDataForbidden`、`InvalidState` | 直接设为 dead |
 
@@ -591,7 +591,7 @@ FROM next WHERE j.id = next.id RETURNING j.*;
    - 研究图在每个 super-step 之后检查这个标志。LangGraph 在每步结束时已经写好 checkpoint，所以可以安全中断。
    - pipeline 在每个步骤之后检查。
 3. 最多等待 `AP_WORKER_GRACE_S`（默认 25 秒，compose 中 `stop_grace_period: 30s`）。超时后调用 `task.cancel()`。
-4. 把这些 job 放回队列：`status='queued', attempts=attempts-1, run_after=now(), locked_by=NULL`。这种情况不算失败，所以 attempts 减回去。research run 的状态改回 `queued`，并推送 status 事件（reason=`worker_shutdown`）。
+4. 把这些 job 放回队列（必须带 CAS 保护，防止覆盖已被 reaper 回收的 job）：`UPDATE jobs SET status='queued', attempts=attempts-1, run_after=now(), locked_by=NULL WHERE id=$1 AND locked_by=$me AND status='running'`。research run 同样用 CAS 改回 `queued`：`WHERE id=$1 AND status='running'`（绝不覆盖 `cancelled`/`awaiting_approval`/`completed`），并推送 status 事件（reason=`worker_shutdown`）。
 5. 下一个 worker 取到 job 后：研究图从 checkpoint 继续执行（`ainvoke(None, config)`）；pipeline 从第一个未完成的步骤继续（见 §5.3）。
 6. 如果进程被 SIGKILL 杀掉，由 reaper 回收，这种情况计入 attempts。
 
@@ -606,7 +606,7 @@ FROM next WHERE j.id = next.id RETURNING j.*;
 | `research.start` | `{run_id}` | `research.start:{run_id}` | `POST /runs` |
 | `research.resume` | `{run_id, approval_id, gate, decision: "approve"|"reject"|"expire", selected?, names?, reason, decided_by}`（字段与 ResumePayload 一致，`selected` 取自 DecisionIn.selected_candidate_keys） | `research.resume:{approval_id}` | 审批决策，或 scheduler 的 `approval_expiry` 经 `services.approvals.expire`（`decision=expire`，`decided_by=system:expiry`）；interactive run 不投递 |
 | `data.update` | `{trade_date, force: bool=false, sources?: ["eastmoney","sina"]}` | `data.update:{date}` | scheduler 或 admin |
-| `pipeline.daily` | `{trade_date, mode: "forward"|"replay", snapshot_id, strategy_version_id?, replay_range?: [a, b], allow_sealed_window?: bool}`（replay 只能回放已上线的 strategy_version；`replay_range` 默认只允许落在 FORWARD 区间，与 HOLDOUT 或 RESERVED 重叠时要求 admin 投递并带 `allow_sealed_window=true`，写 ledger（trial，`tool=paper_replay`）和 audit_log，否则 `SealedWindowError`） | `pipeline.daily:{date}` | data.update 成功后由 handler 投递，或 admin 手动投递 |
+| `pipeline.daily` | `{trade_date, mode: "forward"|"replay", snapshot_id, strategy_version_id?, replay_range?: [a, b], allow_sealed_window?: bool}`（replay 只能回放已上线的 strategy_version；`replay_range` 默认只允许落在 FORWARD 区间，与 HOLDOUT 或 RESERVED 重叠时要求 admin 投递并带 `allow_sealed_window=true`，写 ledger（trial，`tool=paper_replay`）和 audit_log，否则 `SealedWindowError`） | forward：`pipeline.daily:{date}`；replay：`pipeline.replay:{sv_id}:{from}:{to}`（避免与当日 forward 冲突） | data.update 成功后由 handler 投递，或 admin 手动投递 |
 | `monitor.daily` | `{trade_date, pipeline_run_id?, upstream_status}` | `monitor.daily:{date}` | pipeline.daily 结束后（成功或最终失败）投递 |
 | `eval.run` | `{suite: "core"|"smoke", llm_overrides?: {}, cache_mode: "readonly"}` | `eval.run:{suite}:{uuid}` | `POST /admin/jobs` |
 
@@ -619,26 +619,26 @@ sequenceDiagram
   participant G as Research Graph
   participant CK as lg.checkpoints
   participant DB as 业务表
-  W->>DB: 读取 run；如果已 cancelled 或已是终态 → job 直接成功（no-op）
-  W->>DB: run.status=running；status 事件
+  W->>DB: CAS：UPDATE research_runs SET status='running' WHERE id=$1 AND status IN ('queued','awaiting_approval') AND cancel_requested=false（影响 0 行 → 已取消/终态，job 直接成功 no-op）
   W->>CK: aget_state(thread_id=run.thread_id)
   alt start 且没有 checkpoint
     W->>G: astream(initial_state, config)
   else start 且已有 checkpoint（崩溃或退出后重来）
     W->>G: astream(None, config)
   else resume
-    W->>W: 校验 state.interrupts 中存在对应 gate 的 interrupt_id；如果不存在（已经恢复过），改为 astream(None)
+    W->>W: 从 state.interrupts 中按 interrupt.value["approval_id"] == approval_id 匹配 interrupt_id；若已恢复过则改为 astream(None)
     W->>G: astream(Command(resume={interrupt_id: ResumePayload}), config)
   end
   loop 每个 super-step
     G->>DB: 节点包装器写 agent_events（node_start/llm/tool/...）
-    W->>DB: 检查 cancel_requested 和 stop_requested
+    W->>DB: 检查 cancel_requested 和 stop_requested（若触发 RunCancelled，先写 agent_events(error)，再调 services.runs.cancel() 切 cancelled）
   end
-  alt 遇到 interrupt
-    Note over G,DB: gate 节点在 interrupt() 之前调用 ApprovalWriter.ensure_pending(run_id, gate, round)（幂等）：<br/>approvals(kind=gate, unique(run_id, gate, round), payload, requested_by=run.created_by, expires_at=requested_at+cfg.approval.ttl_hours) + audit(approval.create)
-    W->>DB: 事务：run.status=awaiting_approval + agent_events(interrupt) + NOTIFY（worker 不写 approvals；若 cancel_requested=true，改为经 services.runs.cancel() 收尾，见 §2.2）
+  W->>CK: astream 返回后调用 aget_state(config) 检查 state.interrupts（LangGraph 1.x 不向外抛 GraphInterrupt）
+  alt state.interrupts 非空（命中 gate）
+    Note over G,DB: gate 节点在 interrupt() 之前调用 ApprovalWriter.ensure_pending(run_id, gate, round)（幂等，锁 research_runs 行检查 cancel_requested）：<br/>approvals(kind=gate, unique(run_id, gate, round), payload, requested_by=run.created_by, expires_at=requested_at+cfg.approval.ttl_hours) + audit(approval.create)
+    W->>DB: 事务：run.status=awaiting_approval + agent_events(interrupt) + NOTIFY（worker 不写 approvals；若 cancel_requested=true，先写 error 事件再调 services.runs.cancel() 收尾）
     W->>DB: job 成功（当前 job 结束，不占用 worker）
-  else 到达 END
+  else state.next 为空（到达 END）
     W->>DB: run.status=completed，写 outcome；写 manifest；job 成功
   else 抛出异常
     W->>DB: 可重试 → job 退避；不可重试 → run failed，agent_events(error)，job dead
@@ -659,12 +659,12 @@ sequenceDiagram
 6. 最终失败（dead）时生成 P1 告警，**不投递** pipeline（spec §11：跳过当天），但仍投递 `monitor.daily`（`upstream_status=data_failed`），让日报如实记录这一天。
 
 **pipeline.daily**：
-1. 如果 kill-switch 已触发，把 `pipeline_runs.status` 设为 `skipped_kill_switch` 并告警，然后转到第 6 步。
-2. 如果快照是合成数据，拒绝运行（forward 模式）。
-3. 加载当前有效的 strategy_version；如果它被 `paused`，跳过。
-4. `DailyPipeline` 依次执行各步骤，每一步的状态写入 `pipeline_runs.steps`，重跑时跳过已经成功的步骤。订单使用确定性的 `client_order_id = {pipeline_run_id}:{symbol}:{side}`，重复提交会被 OMS 去重。
-5. 对账不一致时，由 `trading/risk` 确定性地触发 kill-switch（P1 告警），不经过 LLM。
-6. 投递 `monitor.daily`。
+1. 区分 `mode`：`replay` 模式使用独立回放账户（`replay-*`），**跳过**全局 live kill-switch 检查、**不触发**全局 live kill-switch、结束后**不投递** `monitor.daily`。
+2. `forward` 模式下，如果 kill-switch 已触发，把 `pipeline_runs.status` 设为 `skipped_kill_switch` 并告警，然后转到第 6 步；如果快照是合成数据，拒绝运行。
+3. 加载当前有效的 strategy_version；如果它被 `paused`（仅 `forward` 模式），跳过。
+4. `run_daily()` 依次执行 5 步 `DailyPipeline` + 第 6 步执行 + 第 7 步对账，每一步的状态写入 `pipeline_runs.steps`，重跑时跳过已经成功的步骤。订单使用确定性的 `client_order_id = {pipeline_run_id}:{symbol}:{side}`，重复提交会被 OMS 去重。
+5. `forward` 模式下对账不一致时，由 `trading/risk` 确定性地触发 kill-switch（P1 告警），不经过 LLM。
+6. `forward` 模式下投递 `monitor.daily`。
 
 **monitor.daily**：运行 Monitor Graph，`thread_id=monitor:{date}`。图中没有 interrupt。产出写入：
 - `daily_reports`，对 date 做 UPSERT；
