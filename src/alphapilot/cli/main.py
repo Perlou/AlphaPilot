@@ -1,0 +1,62 @@
+"""命令行入口 `ap`（api.md §6）。
+
+M0 只有骨架：全局选项、日志初始化、版本号，以及业务异常到退出码的映射。
+各子命令随里程碑加入，放在 cli/<group>.py，用 app.add_typer 注册，避免这个文件越来越大。
+"""
+
+import json
+import sys
+from typing import Annotated
+
+import typer
+
+from alphapilot import __version__
+from alphapilot.core.errors import AlphaPilotError, GuardrailError
+from alphapilot.core.logging import configure_logging
+from alphapilot.core.settings import get_settings
+
+EXIT_UNKNOWN = 1
+EXIT_GUARDRAIL = 5
+
+app = typer.Typer(
+    name="ap",
+    help="AlphaPilot：AI Agent 驱动、人工把关的 A 股量化研究与交易平台。",
+    no_args_is_help=True,
+)
+
+
+@app.callback()
+def root(
+    ctx: typer.Context,
+    json_output: Annotated[bool, typer.Option("--json", help="输出机器可读的 JSON。")] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="输出 DEBUG 级别的日志。")] = False,
+) -> None:
+    """全局选项。日志写 stderr，stdout 只放命令结果。"""
+    settings = get_settings()
+    if verbose:
+        settings = settings.model_copy(update={"log_level": "DEBUG"})
+    configure_logging(settings)
+    ctx.obj = {"json": json_output}
+
+
+@app.command()
+def version(ctx: typer.Context) -> None:
+    """显示版本号。"""
+    if ctx.obj["json"]:
+        print(json.dumps({"version": __version__}))
+    else:
+        print(__version__)
+
+
+def exit_code_for(exc: AlphaPilotError) -> int:
+    """业务异常 → 退出码（api.md §6）：护栏或预算问题（包括 SealedWindowError）为 5，其余为 1。"""
+    return EXIT_GUARDRAIL if isinstance(exc, GuardrailError) else EXIT_UNKNOWN
+
+
+def main() -> None:
+    """脚本入口：把业务异常映射为退出码，不向用户展示 traceback。"""
+    try:
+        app()
+    except AlphaPilotError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        raise SystemExit(exit_code_for(exc)) from exc
