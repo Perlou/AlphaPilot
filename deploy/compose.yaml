@@ -1,0 +1,21 @@
+# M0 只有 Postgres（spec §10）。api、worker、mcp、web 等服务随 M4、M5 加入，完整形态见 architecture.md §6.1。
+name: alphapilot
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ap
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ap}
+      POSTGRES_DB: alphapilot
+      TZ: UTC
+    ports: ["127.0.0.1:${AP_PG_PORT:-5432}:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ap -d alphapilot"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  pgdata: {}

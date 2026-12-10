@@ -1,0 +1,35 @@
+# AlphaPilot 开发命令。依赖从清华镜像安装（见 pyproject.toml 的 [[tool.uv.index]]）。
+# 注意：命令行必须以 Tab 开头。
+.PHONY: help setup fmt lint typecheck imports test check up down
+.DEFAULT_GOAL := help
+
+help: ## 列出可用命令
+	@awk -F':.*## ' '/^[a-z]+:.*## /{printf "%-12s%s\n", $$1, $$2}' $(MAKEFILE_LIST)
+
+setup: ## 安装全部依赖（含 dev 组）
+	uv sync --all-groups
+
+fmt: ## 自动修复 lint 问题并格式化
+	uv run ruff check --fix .
+	uv run ruff format .
+
+lint: ## ruff 检查与格式检查
+	uv run ruff check .
+	uv run ruff format --check .
+
+typecheck: ## mypy（core、quant、tools 为 strict）
+	uv run mypy
+
+imports: ## 依赖方向（architecture.md §5.2）
+	uv run lint-imports
+
+test: ## 默认测试集：不含 integration 与 live_llm
+	AP_OFFLINE=1 uv run pytest -n auto
+
+check: lint typecheck imports test ## M0 验收：make check && uv run ap --help
+
+up: ## 启动 Postgres（deploy/compose.yaml）；端口冲突时用 AP_PG_PORT=5433 make up
+	docker compose -f deploy/compose.yaml up -d --wait
+
+down: ## 停止 Postgres（保留数据卷）
+	docker compose -f deploy/compose.yaml down
