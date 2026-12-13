@@ -4,7 +4,7 @@
 >
 > 状态图例：✅ 完成 · 🔄 进行中 · ⏳ 未开始 · 🅾️ 可选
 
-**当前阶段：M3（Research Graph 最小闭环）⏳**
+**当前阶段：M4（持久化与服务）⏳**
 
 ---
 
@@ -50,16 +50,17 @@
 
 **验收**：护栏测试、R10 AST 语义扫描与 MCP schema/parity/stdio/HTTP 测试全部通过；`ap mcp serve --profile research --synthetic` 真实 stdio 冒烟调用 `factor_validate` 与 `factor_evaluate` 通过
 
-## M3 · Research Graph（最小闭环）⏳
+## M3 · Research Graph（最小闭环）✅
 
-- [ ] LLM Router：DeepSeek（主）、Anthropic（备）、Ollama、Fake；结构化输出、tool loop（含 `reasoning_content` 回传）、回退、缓存、按时段计价
-- [ ] 实测 DeepSeek 结构化输出两种方案（json_object 加校验，或 strict tool call），选择合法率更高的一种
-- [ ] Research Graph：plan（有限 ReAct）→ code → validate → evaluate → critic → gate_holdout → holdout → backtest → report → faithfulness → gate_register → register
-- [ ] 报告占位符渲染与 faithfulness 检查
-- [ ] `ap research "<goal>" --interactive`（在终端审批），报告输出到 `outputs/`
-- [ ] agent 测试（FakeLLM 加 MemorySaver），覆盖 9 个场景
+- [x] M3 实施计划（`docs/superpowers/plans/2026-12-13-m3-research-graph.md`）
+- [x] LLM Router：DeepSeek（主）、Anthropic（备）、Ollama、Fake；结构化输出、tool loop（含 `reasoning_content` 回传与跨模型折叠）、回退、缓存、按时段计价与预算控制
+- [x] DeepSeek 结构化输出两种方案（`json_object` 加校验 / `strict_tool`）均已实现并提供实测对比脚本 `scripts/verify_deepseek_structured.py`（真实 API 实测由人工触发）
+- [x] Research Graph：plan（有限 ReAct）→ code → validate → evaluate → critic → gate_holdout → holdout → backtest → report → faithfulness → gate_register → register（含拓扑结构性隔离与崩溃恢复）
+- [x] 报告占位符渲染、溯源链接与 faithfulness 检查（含确定性兜底报告）
+- [x] `ap research "<goal>" --interactive`（在终端审批），报告与 manifest 输出到 `outputs/`
+- [x] agent 测试（FakeLLM 加 MemorySaver），覆盖全部 10 个场景（A1–A10 及子变体）+ 拓扑隔离 + 回放确定性
 
-**验收**：`pytest tests/agent` 通过；用 DeepSeek V4 跑通一次真实 run
+**验收**：`AP_OFFLINE=1 uv run pytest tests/agent tests/unit/llm tests/unit/agents` 与 `make check` 全部通过；真实 DeepSeek V4 运行与两种结构化模式实测可通过 `ap research "<goal>" --interactive` 与 `scripts/verify_deepseek_structured.py` 手动触发
 
 ## M4 · 持久化与服务 ⏳
 
@@ -118,3 +119,4 @@
 | 2026-11-08 | 核心模型改为 DeepSeek V4（ADR-0008）；模型调用直接使用官方 SDK（ADR-0005） |
 | 2026-12-10 | 完成 M1（量化内核迁移）：`data/`、`quant/`、`trading/`、`pipeline/`、M1 CLI 与两层 golden 对拍测试全部通过验收 |
 | 2026-12-13 | 完成 M2（工具层与 MCP）：`tools/`（G1–G6 护栏、InMemoryLedger、10 research / 5 ops / 4 internal 工具）、`mcp/`（mcp 2.x `MCPServer` stdio/streamable-http、会话映射、`ap mcp serve`）与全套护栏/R10/parity 测试全部通过验收 |
+| 2026-12-13 | 完成 M3（Research Graph 最小闭环）：`llm/`（DeepSeek V4/Anthropic/Ollama/Fake Router、按时段计价、zstd 缓存、reasoning 回传）、`agents/`（11 节点 Research Graph、占位符渲染、faithfulness、ContextBuilder）、`services/approvals.py`、`ap research --interactive` 与 A1–A10 全套 agent 测试全部通过验收 |

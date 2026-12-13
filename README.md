@@ -3,9 +3,9 @@
 > **AI Agent 驱动、由人类把关的 A 股量化研究与交易平台**
 > Agent 当副驾驶负责研究，人当机长做决策。每个数字都由代码算出、可以溯源；每个会影响资金的决定都要经过人工审批。
 
-![status](https://img.shields.io/badge/status-M2-blue) ![python](https://img.shields.io/badge/python-3.12-blue)
+![status](https://img.shields.io/badge/status-M3-blue) ![python](https://img.shields.io/badge/python-3.12-blue)
 
-> 🚧 **当前阶段：M2（工具层与 MCP）已完成，下一步是 M3（Research Graph 最小闭环）。** 下面的“快速开始”描述的是目标形态；当前已可运行 `ap data import-qtc | status | snapshot`、`ap backtest run` 与 `ap mcp serve --profile research|ops`。各项实现进度见 [ROADMAP.md](ROADMAP.md)。
+> 🚧 **当前阶段：M3（Research Graph 最小闭环）已完成，下一步是 M4（持久化与服务）。** 下面的“快速开始”描述的是目标形态；当前已可运行 `ap data import-qtc | status | snapshot`、`ap backtest run`、`ap mcp serve --profile research|ops` 与 `ap research "<goal>" --llm fake --interactive`。各项实现进度见 [ROADMAP.md](ROADMAP.md)。
 
 ---
 
