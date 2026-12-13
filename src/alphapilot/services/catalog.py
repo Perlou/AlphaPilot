@@ -325,9 +325,34 @@ class LLMUsageService:
             )
         ).all()
 
+        by_day = (
+            await session.execute(
+                text(
+                    """
+                    SELECT (ts_start AT TIME ZONE 'Asia/Shanghai')::date AS day,
+                           provider,
+                           count(*) AS calls,
+                           coalesce(sum(cost_usd), 0) AS cost_usd
+                      FROM ap.llm_calls
+                     WHERE ts_start >= CAST(:since AS date)
+                       AND (CAST(:rid AS text) IS NULL OR run_id = :rid)
+                     GROUP BY day, provider
+                     ORDER BY day ASC, provider ASC
+                    """
+                ),
+                {"since": eff_since, "rid": run_id},
+            )
+        ).all()
+
+        cap_row = (
+            await session.execute(text("SELECT value FROM ap.app_settings WHERE key = 'llm.daily_usd_cap'"))
+        ).first()
+        daily_cap = float(cap_row[0]) if (cap_row is not None and isinstance(cap_row[0], (int, float))) else 50.0
+
         return {
             "since": eff_since.isoformat(),
             "run_id": run_id,
+            "daily_usd_cap": daily_cap,
             "totals": {
                 "calls": int(totals.n_calls),
                 "cache_hits": int(totals.n_cache_hits),
@@ -344,6 +369,15 @@ class LLMUsageService:
                     "cost_usd": round(float(r.cost_usd), 6),
                 }
                 for r in by_model
+            ],
+            "by_day": [
+                {
+                    "day": r.day.isoformat(),
+                    "provider": str(r.provider),
+                    "calls": int(r.calls),
+                    "cost_usd": round(float(r.cost_usd), 6),
+                }
+                for r in by_day
             ],
         }
 

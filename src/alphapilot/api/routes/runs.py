@@ -187,14 +187,15 @@ async def stream_run_events(
         nonlocal last_id
         async with container.event_hub.subscribe_run(run_id) as queue:
             yield "retry: 3000\n\n"
-            yield _format_sse(
-                "status",
-                {
-                    "run_id": run_id,
-                    "status": initial_run["status"],
-                    "outcome": initial_run["outcome"],
-                },
-            )
+            if initial_run["status"] not in _TERMINAL_STATUSES:
+                yield _format_sse(
+                    "status",
+                    {
+                        "run_id": run_id,
+                        "status": initial_run["status"],
+                        "outcome": initial_run["outcome"],
+                    },
+                )
 
             while True:
                 async with container.session_factory() as s:

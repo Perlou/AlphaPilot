@@ -15,13 +15,14 @@ from alphapilot import __version__
 from alphapilot.api.deps import AppContainer
 from alphapilot.api.errors import register_exception_handlers
 from alphapilot.api.middleware import CSRFMiddleware, RequestContextMiddleware
-from alphapilot.api.routes import approvals, auth, catalog, health, runs
+from alphapilot.api.routes import approvals, auth, catalog, health, ops, runs
 from alphapilot.core.settings import Settings, get_settings
 from alphapilot.db.engine import create_async_engine_ap, make_async_session_factory
 from alphapilot.db.event_hub import EventHub
 from alphapilot.services.approvals_pg import PgApprovalService
 from alphapilot.services.auth import AuthService
 from alphapilot.services.catalog import AdminService, BacktestsService, FactorsService, LLMUsageService
+from alphapilot.services.ops import OpsQueryService
 from alphapilot.services.runs import RunsService
 
 
@@ -67,6 +68,7 @@ def create_app(
         backtests=BacktestsService(),
         llm_usage=LLMUsageService(),
         admin=AdminService(),
+        ops=OpsQueryService(eff_settings),
     )
 
     @asynccontextmanager
@@ -106,6 +108,7 @@ def create_app(
     app.include_router(runs.router)
     app.include_router(approvals.router)
     app.include_router(catalog.router)
+    app.include_router(ops.router)
 
     return app
 

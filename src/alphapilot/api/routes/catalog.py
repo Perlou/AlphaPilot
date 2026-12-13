@@ -144,10 +144,16 @@ async def stream_notifications(
     async def _gen() -> AsyncIterator[str]:
         async with container.event_hub.subscribe_notifications() as queue:
             yield "retry: 3000\n\n"
+            async with container.session_factory() as s:
+                snap = await container.ops.get_notification_snapshot(s)
+            yield f"event: snapshot\ndata: {json.dumps(snap, ensure_ascii=False, default=str)}\n\n"
             while not await request.is_disconnected():
                 try:
                     msg = await asyncio.wait_for(queue.get(), timeout=heartbeat_s)
                     yield f"event: notification\ndata: {json.dumps(msg, ensure_ascii=False, default=str)}\n\n"
+                    async with container.session_factory() as s:
+                        snap = await container.ops.get_notification_snapshot(s)
+                    yield f"event: snapshot\ndata: {json.dumps(snap, ensure_ascii=False, default=str)}\n\n"
                 except TimeoutError:
                     yield "event: heartbeat\ndata: {}\n\n"
 

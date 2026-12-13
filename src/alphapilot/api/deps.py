@@ -15,6 +15,7 @@ from alphapilot.services.approvals_pg import PgApprovalService
 from alphapilot.services.auth import AuthService, Principal, RoleName, has_role
 from alphapilot.services.catalog import AdminService, BacktestsService, FactorsService, LLMUsageService
 from alphapilot.services.errors import ForbiddenError, UnauthorizedError, ValidationServiceError
+from alphapilot.services.ops import OpsQueryService
 from alphapilot.services.runs import RunsService
 
 
@@ -33,6 +34,7 @@ class AppContainer:
     backtests: BacktestsService
     llm_usage: LLMUsageService
     admin: AdminService
+    ops: OpsQueryService
 
 
 def get_container(request: Request) -> AppContainer:

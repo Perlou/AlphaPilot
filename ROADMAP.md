@@ -4,7 +4,7 @@
 >
 > 状态图例：✅ 完成 · 🔄 进行中 · ⏳ 未开始 · 🅾️ 可选
 
-**当前阶段：M4（持久化与服务）⏳**
+**当前阶段：M5（Web 控制台）✅ — 待确认合并后进入 M6（生产闭环）**
 
 ---
 
@@ -75,13 +75,16 @@
 
 **验收**：`make check` 与真实 Postgres 16 `make itest`（I1–I6、I11、I14、I16）全通过，走通「登录 → 创建 run → Worker → SSE → 审批护栏 → 恢复 → 因子 approved → 审计链校验」完整闭环
 
-## M5 · Web 控制台 ⏳
+## M5 · Web 控制台 ✅
 
-- [ ] 工程搭建（Vite、TS、Tailwind、shadcn/ui、TanStack Query），并由 OpenAPI 生成类型
-- [ ] 页面：Dashboard、Runs、Run 详情（实时时间线）、审批中心、因子库、回测报告、模拟盘、告警与日报、设置与用量
-- [ ] Playwright 冒烟测试（compose 加 fake LLM）
+- [x] M5 实施计划（`docs/superpowers/plans/2026-12-13-m5-web-console.md`）
+- [x] 后端 M5 只读与运维端点补齐（`OpsQueryService` + `/api/v1/snapshots`、`/llm/routing`、`/notifications/stream`、`/paper/*`、`/alerts`、`/daily-reports`、`/ops/kill-switch`、`/pipeline-runs`），`ap serve --export-openapi web/openapi.json` 导出契约并由 `openapi-typescript` 生成类型
+- [x] 工程搭建（React 19、Vite、TypeScript strict、Tailwind CSS v4、TanStack Query v5、React Router v7、ECharts、Zod、安全 `react-markdown`、Vitest、Playwright）
+- [x] 全部 9 大控制台页面：登录、总览 Dashboard、研究任务列表与新建弹窗、Run 详情（实时 SSE 时间线 + Trials 表 + 报告 `ap://trial/` 溯源跳转高亮）、审批中心（`hard_fail` 禁用、`holdout_limit` 限制、二次确认与 `If-Match` + `Idempotency-Key`、`j`/`k` 切换）、因子库看板与详情（无拖拽、合成数据禁止发起上线）、回测列表与报告、模拟盘与 Kill-switch 面板、告警与日报、设置与用量（LLM 费用/只读路由/审计链校验/API Keys/用户与偏好）
+- [x] 部署与静态安全配置：`deploy/Dockerfile.web`、`deploy/nginx.conf`（SSE 关闭代理缓冲）、`deploy/snippets/security-headers.conf`
+- [x] Vitest 组件与工具单测 + Playwright 真实 Postgres 16 + FastAPI + FakeLLM Worker 端到端冒烟测试通过
 
-**验收**：`pnpm -C web build` 成功，e2e 冒烟测试通过
+**验收**：`pnpm -C web typecheck && pnpm -C web test && pnpm -C web build` 与 Playwright 端到端冒烟测试（`web/e2e/smoke.spec.ts`）全通过
 
 ## M6 · 生产闭环 ⏳
 
@@ -122,3 +125,4 @@
 | 2026-12-13 | 完成 M2（工具层与 MCP）：`tools/`（G1–G6 护栏、InMemoryLedger、10 research / 5 ops / 4 internal 工具）、`mcp/`（mcp 2.x `MCPServer` stdio/streamable-http、会话映射、`ap mcp serve`）与全套护栏/R10/parity 测试全部通过验收 |
 | 2026-12-13 | 完成 M3（Research Graph 最小闭环）：`llm/`（DeepSeek V4/Anthropic/Ollama/Fake Router、按时段计价、zstd 缓存、reasoning 回传）、`agents/`（11 节点 Research Graph、占位符渲染、faithfulness、ContextBuilder）、`services/approvals.py`、`ap research --interactive` 与 A1–A10 全套 agent 测试全部通过验收 |
 | 2026-12-13 | 完成 M4（持久化与服务）：SQLAlchemy 2 全表与 Alembic 初始迁移（`ap`/`lg` schema、只追加 trigger、审计哈希链、角色列权限）、`AsyncPostgresSaver`、`PgLedger`/`PgStores`、`jobs` 队列与异步 Worker/Reaper、FastAPI 薄适配层与 `EventHub` SSE、JWT/CSRF/API Key/RBAC、服务端 CLI，全套单元测试与真实 Postgres 16 集成测试（I1–I6、I11、I14、I16）全部通过 |
+| 2026-12-13 | 完成 M5（Web 控制台）：补齐 M5 后端运维/模拟盘/告警/通知流/路由只读接口与 OpenAPI 导出，完成 React 19 + Vite + TS strict + Tailwind v4 + TanStack Query + ECharts 前端工程、全部 9 大控制台页面、SSE 实时时间线、审批护栏交互、`ap://trial/` 报告溯源高亮、Nginx/Dockerfile 部署配置，Vitest 单测与真实 Postgres 16 + FastAPI + FakeLLM Worker 的 Playwright 端到端闭环验收全部通过 |

@@ -63,11 +63,24 @@ def _format_approval_row(
             "admin" if str(row.action or "") == "release_kill_switch" else "approver"
         )
         role_ok = has_role(viewer.role, req_role)
+        block_reasons: list[str] = []
+        if str(row.status) != "pending":
+            block_reasons.append("already_decided")
+        if not role_ok:
+            block_reasons.append(f"requires_{req_role}")
+        if is_self and not allow_self:
+            block_reasons.append("self_approval_forbidden")
+        has_approvable = (not items) or any(not bool(it.get("hard_fail")) for it in items)
+        if items and not has_approvable:
+            block_reasons.append("all_candidates_hard_fail")
         can_decide = str(row.status) == "pending" and role_ok and (not is_self or allow_self)
+        can_approve = can_decide and has_approvable
         out["viewer"] = {
             "can_decide": can_decide,
+            "can_approve": can_approve,
             "is_self": is_self,
             "can_self_approve": allow_self,
+            "block_reasons": block_reasons,
         }
     return out
 

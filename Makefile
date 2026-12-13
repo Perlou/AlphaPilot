@@ -1,6 +1,6 @@
 # AlphaPilot 开发命令。依赖从清华镜像安装（见 pyproject.toml 的 [[tool.uv.index]]）。
 # 注意：命令行必须以 Tab 开头。
-.PHONY: help setup fmt lint typecheck imports test check up down migrate itest
+.PHONY: help setup fmt lint typecheck imports test check up down migrate itest web-gen web-test web-build
 .DEFAULT_GOAL := help
 
 help: ## 列出可用命令
@@ -40,3 +40,14 @@ up: ## 启动 Postgres（deploy/compose.yaml）；端口冲突时用 AP_PG_PORT=
 
 down: ## 停止 Postgres（保留数据卷）
 	docker compose -f deploy/compose.yaml down
+
+web-gen: ## 导出后端 OpenAPI 契约并重新生成前端 TS 类型
+	uv run ap serve --export-openapi web/openapi.json
+	pnpm -C web gen:api
+
+web-test: ## 前端 TypeScript 类型检查与 Vitest 单测
+	pnpm -C web typecheck
+	pnpm -C web test
+
+web-build: ## 前端生产构建
+	pnpm -C web build
