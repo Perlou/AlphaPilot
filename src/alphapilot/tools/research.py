@@ -852,7 +852,9 @@ def _run_backtest_run(ctx: ToolContext, params: BacktestRunIn) -> ToolResult:  #
             trial_id=existing_bt.bt_trial_id,
         )
 
-    pool: Literal["explore", "post_gate"] = "post_gate" if window == "HOLDOUT" else "explore"
+    pool: Literal["explore", "post_gate"] = (
+        "post_gate" if (window == "HOLDOUT" or ctx.profile == "internal") else "explore"
+    )
     res = ctx.ledger.reserve(ctx.run_id, 1, pool=pool, api_key_id=ctx.actor.api_key_id)
 
     try:
