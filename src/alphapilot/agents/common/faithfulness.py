@@ -18,6 +18,7 @@ _SECTION_TAG_RE = re.compile(r"<!--\s*section:([a-z_]+)\s*-->")
 _HEADING_NUM_RE = re.compile(r"(?m)^\s*#{1,6}\s+\d+(?:\.\d+)*\.?\s+")
 _LIST_MARKER_RE = re.compile(r"(?m)^\s*\d+\.\s+")
 _ISO_DATE_RE = re.compile(r"\b(?:19|20)\d{2}[-/]\d{1,2}(?:[-/]\d{1,2})?\b")
+_EVIDENCE_ID_RE = re.compile(r"\bev:[a-z_]+:[A-Za-z0-9_.\-:]+\b")
 _CODE_ID_RE = re.compile(r"\b(?:[036]\d{5}|(?:43|83|87|92)\d{4})(?:\.(?:SH|SZ|BJ|SSE|SZSE|BSE))?\b")
 _NUM_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_])([+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?|[+-]?\d+(?:\.\d+)?)(?:[eE]([+-]?\d+))?(%|bps|bp|万|亿)?"
@@ -128,10 +129,11 @@ def _strip_prose_for_number_scan(template: str, known_dsl: set[str]) -> str:
     text = _SECTION_TAG_RE.sub(" ", text)
     # 2. 仅移除已登记的精确 DSL 表达式反引号片段
     text = _strip_known_dsl_code_spans(text, known_dsl)
-    # 3. 移除标题编号、列表编号、日期与股票代码
+    # 3. 移除标题编号、列表编号、日期、证据 ID 与股票代码
     text = _HEADING_NUM_RE.sub(" ", text)
     text = _LIST_MARKER_RE.sub(" ", text)
     text = _ISO_DATE_RE.sub(" ", text)
+    text = _EVIDENCE_ID_RE.sub(" ", text)
     return _CODE_ID_RE.sub(" ", text)
 
 

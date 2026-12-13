@@ -27,6 +27,7 @@ from alphapilot.db.jobs import (
     succeed_job,
 )
 from alphapilot.worker.reaper import ReaperService
+from alphapilot.worker.scheduler import TradingScheduler
 
 _LOG = structlog.get_logger(__name__)
 
@@ -49,6 +50,7 @@ class WorkerRunner:
         grace_s: float = 25.0,
         enable_reaper: bool = True,
         reaper_interval_s: float = 30.0,
+        enable_scheduler: bool = False,
     ) -> None:
         self._dsn = to_psycopg_dsn(database_url, search_path="ap,public")
         self._sf = session_factory
@@ -61,6 +63,8 @@ class WorkerRunner:
         self._enable_reaper = enable_reaper
         self._reaper_interval_s = reaper_interval_s
         self._reaper = ReaperService(session_factory)
+        self._enable_scheduler = enable_scheduler
+        self._scheduler = TradingScheduler(session_factory)
 
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
@@ -227,6 +231,11 @@ class WorkerRunner:
 
         listen_task = asyncio.create_task(self._listen_jobs_loop(), name="worker-listen")
         reaper_task = asyncio.create_task(self._reaper_loop(), name="worker-reaper") if self._enable_reaper else None
+        sched_task = (
+            asyncio.create_task(self._scheduler.run_loop(self._stop), name="worker-scheduler")
+            if self._enable_scheduler
+            else None
+        )
 
         _LOG.info("worker.started", worker_id=self.worker_id, concurrency=self._concurrency)
         try:
@@ -256,6 +265,10 @@ class WorkerRunner:
                 reaper_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await reaper_task
+            if sched_task is not None:
+                sched_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await sched_task
 
             if self._inflight:
                 _LOG.info("worker.draining", inflight=len(self._inflight), grace_s=self._grace_s)

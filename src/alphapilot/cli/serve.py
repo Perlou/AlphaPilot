@@ -19,6 +19,7 @@ from alphapilot.db.engine import (
 )
 from alphapilot.services.checkpointer import open_async_checkpointer
 from alphapilot.worker.handlers import ResearchJobHandler
+from alphapilot.worker.production import ProductionJobHandlers
 from alphapilot.worker.runner import WorkerRunner
 
 
@@ -59,18 +60,26 @@ async def _run_worker_async(*, concurrency: int, enable_reaper: bool, once: bool
                 sync_sf=sync_sf,
                 checkpointer=checkpointer,
             )
+            prod_handlers = ProductionJobHandlers(
+                settings=settings,
+                async_sf=async_sf,
+            )
             runner = WorkerRunner(
                 database_url=dsn,
                 session_factory=async_sf,
                 handlers={
                     "research.start": research_handler.handle,
                     "research.resume": research_handler.handle,
+                    "data.update": prod_handlers.handle_data_update,
+                    "pipeline.daily": prod_handlers.handle_pipeline_daily,
+                    "monitor.daily": prod_handlers.handle_monitor_daily,
                 },
                 concurrency=concurrency,
                 poll_interval_s=settings.worker_poll_interval_s,
                 heartbeat_s=settings.worker_heartbeat_s,
                 grace_s=float(settings.worker_grace_s),
                 enable_reaper=enable_reaper,
+                enable_scheduler=enable_reaper,
             )
             if once:
                 job = await runner.process_one()

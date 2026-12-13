@@ -24,6 +24,7 @@ from alphapilot.services.errors import (
     ValidationServiceError,
 )
 from alphapilot.services.pagination import decode_cursor, encode_cursor
+from alphapilot.services.strategy_versions import create_strategy_version_from_production
 
 _DSL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,40}$")
 _MIN_REASON_LEN = 10
@@ -327,7 +328,19 @@ class PgApprovalService:
                     ),
                     {"now": now, "fid": int(row.subject_factor_id)},
                 )
+                await create_strategy_version_from_production(
+                    session,
+                    approval_id=approval_id,
+                    actor=actor.user_id,
+                )
         elif kind == "retire" and decision == "approve" and row.subject_factor_id is not None:
+            frow = (
+                await session.execute(
+                    text("SELECT status::text AS status FROM ap.factors WHERE id = :fid FOR UPDATE"),
+                    {"fid": int(row.subject_factor_id)},
+                )
+            ).first()
+            was_prod = frow is not None and str(frow.status) == "production"
             await session.execute(
                 text(
                     """
@@ -338,6 +351,138 @@ class PgApprovalService:
                 ),
                 {"now": now, "fid": int(row.subject_factor_id)},
             )
+            if was_prod:
+                await create_strategy_version_from_production(
+                    session,
+                    approval_id=approval_id,
+                    actor=actor.user_id,
+                )
+        elif kind == "ops_action" and decision == "approve":
+            await self._apply_ops_action(
+                session,
+                action=str(row.action or ""),
+                payload=dict(row.payload) if isinstance(row.payload, dict) else {},
+                approval_id=approval_id,
+                actor=actor,
+                reason=clean_reason,
+                now=now,
+            )
+
+    async def _apply_ops_action(
+        self,
+        session: AsyncSession,
+        *,
+        action: str,
+        payload: dict[str, Any],
+        approval_id: str,
+        actor: Principal,
+        reason: str,
+        now: datetime,
+    ) -> None:
+        """执行已批准的 ops_action 副作用（agents.md §8.4、api.md §2.3）。"""
+        params = dict(payload.get("params") or payload)
+        if action == "release_kill_switch":
+            scope = str(params.get("scope") or "global")
+            latest_nav = (
+                await session.execute(text("SELECT reconciled FROM ap.nav_daily ORDER BY trade_date DESC LIMIT 1"))
+            ).first()
+            if latest_nav is not None and not bool(latest_nav.reconciled):
+                raise ConflictError(
+                    "最新一日模拟盘对账未通过，禁止解除 Kill-switch（spec §5.4）",
+                    error_type="reconciliation-failed",
+                )
+            await session.execute(
+                text(
+                    """
+                    UPDATE ap.kill_switch_state
+                       SET engaged = false,
+                           release_approval_id = :aid,
+                           released_at = :now,
+                           released_by = :actor,
+                           version = version + 1
+                     WHERE scope = :sc
+                    """
+                ),
+                {"aid": approval_id, "now": now, "actor": actor.user_id, "sc": scope},
+            )
+            await session.execute(
+                text(
+                    """
+                    UPDATE ap.paper_accounts
+                       SET status = 'active', version = version + 1, updated_at = now()
+                     WHERE status = 'paused'
+                    """
+                )
+            )
+            await pg_notify_async(session, "notifications", json.dumps({"t": "kill_switch.released", "scope": scope}))
+        elif action == "pause_strategy":
+            await session.execute(
+                text("SELECT ap.engage_kill_switch('global', :reason, :actor)"),
+                {"reason": f"审批执行 pause_strategy：{reason}", "actor": actor.user_id},
+            )
+            await session.execute(
+                text(
+                    """
+                    UPDATE ap.paper_accounts
+                       SET status = 'paused', version = version + 1, updated_at = now()
+                     WHERE status = 'active'
+                    """
+                )
+            )
+        elif action == "retire_factor":
+            fname = str(params.get("factor_name") or "")
+            if not fname:
+                return
+            frow = (
+                await session.execute(
+                    text("SELECT id, status::text AS status FROM ap.factors WHERE name = :n FOR UPDATE"),
+                    {"n": fname},
+                )
+            ).first()
+            if frow is not None and str(frow.status) == "production":
+                await session.execute(
+                    text("UPDATE ap.factors SET status = 'retired', retired_at = :now WHERE id = :fid"),
+                    {"now": now, "fid": int(frow.id)},
+                )
+                await create_strategy_version_from_production(
+                    session,
+                    approval_id=approval_id,
+                    actor=actor.user_id,
+                )
+        elif action == "reduce_gross":
+            target_gross = float(params.get("target_gross", 0.5))
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO ap.app_settings (key, value, updated_by, updated_at)
+                    VALUES ('trading.target_gross', CAST(:val AS jsonb), :actor, now())
+                    ON CONFLICT (key) DO UPDATE
+                      SET value = EXCLUDED.value,
+                          updated_by = EXCLUDED.updated_by,
+                          updated_at = now(),
+                          version = ap.app_settings.version + 1
+                    """
+                ),
+                {"val": json.dumps(target_gross), "actor": actor.user_id},
+            )
+        elif action == "rerun_data_update":
+            td = str(params.get("date") or now.date().isoformat())
+            await enqueue_job_async(
+                session,
+                kind="data.update",
+                payload={"date": td, "source": str(params.get("source") or "auto"), "approval_id": approval_id},
+                unique_key=f"data.update:{td}:ops:{approval_id}",
+            )
+        elif action == "rerun_pipeline":
+            td = str(params.get("date") or now.date().isoformat())
+            await enqueue_job_async(
+                session,
+                kind="pipeline.daily",
+                payload={"date": td, "mode": "forward", "approval_id": approval_id},
+                unique_key=f"pipeline.daily:{td}:ops:{approval_id}",
+            )
+        elif action == "no_action":
+            return
 
     async def decide(
         self,

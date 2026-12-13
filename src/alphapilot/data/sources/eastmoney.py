@@ -180,3 +180,16 @@ class EastmoneySource:
             return out
 
         return retry(_call, max_retries=self.max_retries, sleep=self._sleep)
+
+    def fetch_constituents(self, index_code: str) -> pd.DataFrame:
+        """获取指数当前成分股列表（如 000300 沪深 300）。"""
+        ak = self._akshare()
+
+        def _call() -> pd.DataFrame:
+            self._throttle()
+            raw = ak.index_stock_cons_csindex(symbol=index_code)
+            if raw is None or raw.empty:
+                raise SourceError(f"东财指数成分股返回空数据：{index_code}")
+            return pd.DataFrame(raw)
+
+        return retry(_call, max_retries=self.max_retries, sleep=self._sleep)

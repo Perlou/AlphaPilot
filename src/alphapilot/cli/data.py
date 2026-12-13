@@ -12,6 +12,7 @@ import typer
 from alphapilot.core.settings import get_settings
 from alphapilot.data.importers import import_qtc
 from alphapilot.data.lake import Lake
+from alphapilot.data.refresh import refresh_lake
 from alphapilot.data.snapshot import FileSnapshotRepository, create_snapshot, verify_snapshot
 
 data_app = typer.Typer(help="数据湖导入、状态检查与不可变快照管理。", no_args_is_help=True)
@@ -129,4 +130,38 @@ def cmd_snapshot(
         print(
             f"快照 {snap_id}（{manifest.universe_id}，{manifest.date_min} ~ {manifest.date_max}，"
             f"hash={manifest.content_hash[:12]}，verified={payload['verified']}）"
+        )
+
+
+@data_app.command("update")
+def cmd_update(
+    ctx: typer.Context,
+    *,
+    universe_id: Annotated[
+        str, typer.Option("--universe", help="股票池 ID（hs300_current 或 course_panel_v1）。")
+    ] = "hs300_current",
+    end: Annotated[str | None, typer.Option("--end", help="刷新截止日期 YYYY-MM-DD（默认今日）。")] = None,
+    lake_dir: Annotated[Path | None, typer.Option("--lake", help="AlphaPilot 数据湖根目录。")] = None,
+    snapshot: Annotated[bool, typer.Option("--snapshot/--no-snapshot", help="刷新后生成不可变快照。")] = True,
+    max_symbols: Annotated[int | None, typer.Option("--max-symbols", help="仅刷新前 N 只标的（调试用）。")] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="输出 JSON。")] = False,
+) -> None:
+    """将指定股票池（含沪深 300 成分股）刷新至最新交易日并生成带偏差披露的不可变快照。"""
+    lake = _resolve_lake(lake_dir)
+    end_dt = date.fromisoformat(end) if end else None
+    rep = refresh_lake(
+        lake,
+        universe_id=universe_id,
+        end_date=end_dt,
+        create_snap=snapshot,
+        max_symbols=max_symbols,
+    )
+    payload = rep.to_dict()
+    if _want_json(ctx, json_output):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"刷新完成：{rep.universe_id}（as_of={rep.as_of}），"
+            f"成功 {rep.symbols_updated}/{rep.symbols_requested}，失败 {len(rep.symbols_failed)}，"
+            f"快照={rep.snapshot_id or '未生成'}，偏差披露={len(rep.known_biases)} 条"
         )

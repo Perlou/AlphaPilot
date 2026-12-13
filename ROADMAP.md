@@ -4,7 +4,7 @@
 >
 > 状态图例：✅ 完成 · 🔄 进行中 · ⏳ 未开始 · 🅾️ 可选
 
-**当前阶段：M5（Web 控制台）✅ — 待确认合并后进入 M6（生产闭环）**
+**当前阶段：M6（生产闭环）✅ — 待确认合并后进入 M7（扩展与收尾）**
 
 ---
 
@@ -86,17 +86,18 @@
 
 **验收**：`pnpm -C web typecheck && pnpm -C web test && pnpm -C web build` 与 Playwright 端到端冒烟测试（`web/e2e/smoke.spec.ts`）全通过
 
-## M6 · 生产闭环 ⏳
+## M6 · 生产闭环 ✅
 
-- [ ] `compile_to_factor`：已批准的 DSL 因子进入注册表，promote 后生成 strategy_version
-- [ ] 数据刷新到最新交易日；股票池扩展到沪深 300 成分股（附带 known_biases）
-- [ ] `ap trade paper --replay A:B | --date D`，每日对账
-- [ ] Scheduler：交易日 16:30 依次运行数据更新、每日流水线、监控
-- [ ] Monitor Graph：日报、ops 建议审批
-- [ ] kill-switch（确定性代码，处理 P1 告警）
-- [ ] runbook 初版
+- [x] M6 实施计划（`docs/superpowers/plans/2026-12-13-m6-production-loop.md`）
+- [x] `compile_to_factor` 与策略版本闭环：已批准非合成 DSL 因子经 `promote` 审批后同事务生成新不可变 `strategy_version`（`sv_<ULID>`、`seq+1`，旧活跃版本置 `superseded`），运行时经 `compile_to_factor` 编译进入隔离 `FactorRegistry`
+- [x] 数据刷新与沪深 300 股票池（`data/refresh.py`、`ap data update`）：支持 `hs300_current`（自动附带幸存者偏差、静态行业分类、停牌填充 `known_biases`）与质量检查、不可变快照生成
+- [x] 模拟盘持久化运行、历史回放与每日对账（`services/paper.py`、`ap trade paper --replay A:B | --date D`）：含封存窗口信任边界校验（`SealedWindowError` 与 `allow_sealed_window` 审计/trial 记录）、Worker 崩溃后重跑幂等（`pipeline_runs`/`orders`/`trades`/`nav_daily` 全幂等键保护）
+- [x] Scheduler（`worker/scheduler.py`）与生产 Worker 任务处理器（`worker/production.py`）：交易日 16:30（Asia/Shanghai）幂等串联触发 `data.update` → `pipeline.daily` → `monitor.daily`
+- [x] Monitor Graph（`agents/monitor/`、`services/monitor.py`、`ap monitor report --date D`）：`collect → diagnose → propose → report → faithfulness`（无 `interrupt`、6 动作白名单校验、kill-switch 过滤 `pause_strategy`、伪造数字重写与确定性兜底日报），并补齐 `ops_action`（含 `release_kill_switch` 对账前置校验、`reduce_gross`、`pause_strategy`、`retire_factor`、`rerun_*`）审批执行路径
+- [x] 确定性 Kill-Switch（P1 对账不一致、单日亏损超限、流水线失败且存在挂单同步暂停，绝不经过 LLM）
+- [x] 运维手册初版（`docs/runbook.md`）与生产 CLI（`ap data update`、`ap factor list|show|promote|retire`、`ap trade paper`、`ap monitor report`）
 
-**验收**：replay 能产出 NAV 并且对账通过；kill 掉 worker 后重跑结果幂等；日报 faithfulness 检查通过
+**验收**：离线单测 + 真实 Postgres 16 集成测试（`tests/integration/test_production_m6.py` + 既有 M4 共 8/8 通过）全部通过：promote 生成 `strategy_version`、replay 产出 NAV 且对账通过、模拟崩溃重跑幂等、P1 触发 Kill-Switch、Monitor 日报 `faithfulness` 通过且审计哈希链完整
 
 ## M7 · 扩展与收尾 ⏳
 
@@ -126,3 +127,4 @@
 | 2026-12-13 | 完成 M3（Research Graph 最小闭环）：`llm/`（DeepSeek V4/Anthropic/Ollama/Fake Router、按时段计价、zstd 缓存、reasoning 回传）、`agents/`（11 节点 Research Graph、占位符渲染、faithfulness、ContextBuilder）、`services/approvals.py`、`ap research --interactive` 与 A1–A10 全套 agent 测试全部通过验收 |
 | 2026-12-13 | 完成 M4（持久化与服务）：SQLAlchemy 2 全表与 Alembic 初始迁移（`ap`/`lg` schema、只追加 trigger、审计哈希链、角色列权限）、`AsyncPostgresSaver`、`PgLedger`/`PgStores`、`jobs` 队列与异步 Worker/Reaper、FastAPI 薄适配层与 `EventHub` SSE、JWT/CSRF/API Key/RBAC、服务端 CLI，全套单元测试与真实 Postgres 16 集成测试（I1–I6、I11、I14、I16）全部通过 |
 | 2026-12-13 | 完成 M5（Web 控制台）：补齐 M5 后端运维/模拟盘/告警/通知流/路由只读接口与 OpenAPI 导出，完成 React 19 + Vite + TS strict + Tailwind v4 + TanStack Query + ECharts 前端工程、全部 9 大控制台页面、SSE 实时时间线、审批护栏交互、`ap://trial/` 报告溯源高亮、Nginx/Dockerfile 部署配置，Vitest 单测与真实 Postgres 16 + FastAPI + FakeLLM Worker 的 Playwright 端到端闭环验收全部通过 |
+| 2026-12-13 | 完成 M6（生产闭环）：实现因子上线/下线同事务生成不可变 `strategy_version`、`hs300_current` 数据刷新与偏差披露、`PaperTradingService` 持久化模拟盘/历史回放/封存窗口校验/崩溃重跑幂等与确定性 P1 Kill-Switch、`Monitor Graph`（6 动作白名单 + 日报 `faithfulness` 兜底）、交易日 16:30 `TradingScheduler`、生产 CLI 与 `docs/runbook.md`，全套离线单测与真实 Postgres 16 生产闭环集成测试全部通过 |

@@ -3,9 +3,9 @@
 > **AI Agent 驱动、由人类把关的 A 股量化研究与交易平台**
 > Agent 当副驾驶负责研究，人当机长做决策。每个数字都由代码算出、可以溯源；每个会影响资金的决定都要经过人工审批。
 
-![status](https://img.shields.io/badge/status-M5-blue) ![python](https://img.shields.io/badge/python-3.12-blue)
+![status](https://img.shields.io/badge/status-M6-blue) ![python](https://img.shields.io/badge/python-3.12-blue)
 
-> 🚧 **当前阶段：M5（Web 控制台）已完成，下一步是 M6（生产闭环）。** 当前已可运行完整的 Postgres 16 持久化服务、CLI 与 React 19 Web 控制台（`ap serve` + `ap worker` + `pnpm -C web dev`），覆盖研究任务实时 SSE 轨迹、审批中心、因子库看板、回测报告、模拟盘与 Kill-switch、告警日报、LLM 用量与审计链校验。各项实现进度见 [ROADMAP.md](ROADMAP.md)。
+> 🚧 **当前阶段：M6（生产闭环）已完成，下一步是 M7（扩展与收尾）。** 当前已打通「研究发现 → 人工审批入库与上线 → 不可变 `strategy_version`（`compile_to_factor`）→ 沪深 300 刷新 → 每日 16:30 Scheduler → 模拟盘撮合与对账（崩溃幂等 + 确定性 P1 Kill-Switch）→ Monitor Graph 日报与白名单运维建议审批 → Web 控制台」完整生产闭环，配套运维手册见 [docs/runbook.md](docs/runbook.md)。各项实现进度见 [ROADMAP.md](ROADMAP.md)。
 
 ---
 
