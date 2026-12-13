@@ -9,6 +9,7 @@ import time
 from collections.abc import Mapping
 from typing import Any, Protocol
 
+import structlog
 from pydantic import ValidationError
 
 from alphapilot.core.errors import GuardrailError
@@ -33,6 +34,8 @@ from alphapilot.tools.models import (
     ToolSpec,
     make_budget_dict,
 )
+
+logger = structlog.get_logger(__name__)
 
 
 class ToolGateway(Protocol):
@@ -289,6 +292,7 @@ class InProcessGateway:
             )
             return res
         except Exception:
+            logger.exception("tool_internal_error", tool=spec.name, run_id=ctx.run_id, actor=ctx.actor.id)
             res = self._make_error_result(
                 tool_name=spec.name,
                 code=ToolErrorCode.INTERNAL,

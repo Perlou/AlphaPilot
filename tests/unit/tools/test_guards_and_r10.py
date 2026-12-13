@@ -246,6 +246,18 @@ def test_g3_holdout_guards_and_backtest_precondition(small_panel: Any) -> None: 
         gw.call_or_raise("holdout.evaluate", {"approval_id": apv.approval_id, "canonical_hash": h3}, ctx_int)
     assert e_sel.value.code == ToolErrorCode.HOLDOUT_NOT_SELECTED
 
+    # HOLDOUT 回测缺少 approval_id -> 抛 HoldoutViolation 并记录 guardrail.block 审计日志
+    audit_before = len(stores.audit.records)
+    with pytest.raises(HoldoutViolation) as e_no_apv_bt:
+        gw.call_or_raise(
+            "backtest.run",
+            {"trial_id": tid1, "window": "HOLDOUT", "method": "topn", "top_n": 15},
+            ctx_int,
+        )
+    assert e_no_apv_bt.value.code == ToolErrorCode.HOLDOUT_NO_APPROVAL
+    assert len(stores.audit.records) == audit_before + 1
+    assert stores.audit.records[-1].action == "guardrail.block"
+
     # G3 规则 6：未做 holdout.evaluate 前请求 HOLDOUT 回测 -> E_HOLDOUT_NOT_EVALUATED（不写 trial 不扣预算）
     before_wm = stores.ledger.watermark()
     with pytest.raises(HoldoutViolation) as e_pre:

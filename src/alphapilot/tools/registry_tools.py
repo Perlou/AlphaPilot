@@ -87,9 +87,6 @@ def _run_registry_propose(ctx: ToolContext, params: RegistryProposeIn) -> ToolRe
     run_kind = ctx.services.run_kind_lookup(ctx.run_id) if ctx.services.run_kind_lookup is not None else "research"
     if run_kind == "research":
         round_num = 0
-        # 幂等保护：gate_register 重跑命中同一 (run_id, "register", 0) 直接返回已有审批，不改动 factors
-        existing_probe = ctx.services.approval_reader.ensure_pending
-        _ = existing_probe
     else:
         round_num = ctx.services.approval_reader.next_round(run_id=ctx.run_id, gate="register")
 

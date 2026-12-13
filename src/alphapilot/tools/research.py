@@ -23,7 +23,7 @@ from alphapilot.quant.stats.ic import ic_stats, split_half
 from alphapilot.quant.stats.multiple import correct as stats_correct_fn
 from alphapilot.quant.stats.performance import max_drawdown_nav, sharpe_ratio
 from alphapilot.tools.context import BacktestRecord, IsDataView, ToolContext
-from alphapilot.tools.errors import ToolErrorCode
+from alphapilot.tools.errors import HoldoutViolation, ToolErrorCode
 from alphapilot.tools.guards import check_holdout_backtest_precondition, mean_cs_spearman, sanitize_text
 from alphapilot.tools.ledger import TrialRecord
 from alphapilot.tools.models import (
@@ -822,10 +822,9 @@ def _run_backtest_run(ctx: ToolContext, params: BacktestRunIn) -> ToolResult:  #
 
     if window == "HOLDOUT":
         if not approval_id:
-            return _err_result(
-                "backtest.run",
-                ToolErrorCode.HOLDOUT_NO_APPROVAL,
+            raise HoldoutViolation(
                 "HOLDOUT 回测必须提供已批准的 approval_id",
+                code=ToolErrorCode.HOLDOUT_NO_APPROVAL,
             )
         check_holdout_backtest_precondition(
             ctx,
