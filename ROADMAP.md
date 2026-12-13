@@ -4,7 +4,7 @@
 >
 > 状态图例：✅ 完成 · 🔄 进行中 · ⏳ 未开始 · 🅾️ 可选
 
-**当前阶段：M2（工具层与 MCP）⏳**
+**当前阶段：M3（Research Graph 最小闭环）⏳**
 
 ---
 
@@ -39,15 +39,16 @@
 
 **验收**：`AP_REQUIRE_GOLDEN=1 AP_OFFLINE=1 pytest tests/unit tests/golden` 全部通过（缺少 qtc 缓存时直接失败）；冒烟测试 `ap data import-qtc | status | snapshot`、`ap backtest run`
 
-## M2 · 工具层与 MCP ⏳
+## M2 · 工具层与 MCP ✅
 
-- [ ] `tools/`：ToolContext、ToolResult、内存版 TrialLedger
-- [ ] 护栏：数据截止、预算、holdout 只能用一次、输出脱敏、工具不能审批
-- [ ] research profile 的 10 个工具、ops profile 的 5 个工具
-- [ ] MCP server（mcp 2.x 的 `MCPServer`；stdio 和 streamable-http；对外的工具名把点号换成下划线，如 `factor_evaluate`）
-- [ ] 外部 MCP 会话映射为 interactive run
+- [x] M2 实施计划（`docs/superpowers/plans/2026-12-10-m2-tools-mcp.md`）
+- [x] `tools/`：ToolContext、ToolResult、内存版 TrialLedger、InProcessGateway
+- [x] 护栏：数据截止（G1）、三层预算与 post_gate（G2）、holdout 一次性与回测前置校验（G3）、工具不能审批（G4）、输出脱敏（G5）、资源与限流（G6）
+- [x] research profile 的 10 个工具、ops profile 的 5 个工具、internal profile 的 4 个工具
+- [x] MCP server（mcp 2.x 的 `MCPServer`；stdio 和 streamable-http；对外的工具名把点号换成下划线，如 `factor_evaluate`）
+- [x] 外部 MCP 会话映射为 interactive run、`ap mcp serve` 与 `MCPGateway` parity 测试
 
-**验收**：护栏测试通过；在 MCP Inspector 和 Claude Code 中能调用 `factor.evaluate`
+**验收**：护栏测试、R10 AST 语义扫描与 MCP schema/parity/stdio/HTTP 测试全部通过；`ap mcp serve --profile research --synthetic` 真实 stdio 冒烟调用 `factor_validate` 与 `factor_evaluate` 通过
 
 ## M3 · Research Graph（最小闭环）⏳
 
@@ -116,3 +117,4 @@
 | 2026-11-08 | 初版：确定方向（Agent 研究加交易平台）、名称 AlphaPilot、技术栈 LangGraph 加 MCP、vnpy 定位、React 控制台 |
 | 2026-11-08 | 核心模型改为 DeepSeek V4（ADR-0008）；模型调用直接使用官方 SDK（ADR-0005） |
 | 2026-12-10 | 完成 M1（量化内核迁移）：`data/`、`quant/`、`trading/`、`pipeline/`、M1 CLI 与两层 golden 对拍测试全部通过验收 |
+| 2026-12-13 | 完成 M2（工具层与 MCP）：`tools/`（G1–G6 护栏、InMemoryLedger、10 research / 5 ops / 4 internal 工具）、`mcp/`（mcp 2.x `MCPServer` stdio/streamable-http、会话映射、`ap mcp serve`）与全套护栏/R10/parity 测试全部通过验收 |
