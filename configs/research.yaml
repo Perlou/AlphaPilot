@@ -4,10 +4,23 @@ research:
   horizon: 5
   sample_every: 5
   k_hypotheses: 3
-  max_trials: 30
-  holdout_limit: 5
+  max_trials: 14
+  holdout_limit: 2
+  target_candidates: 2
+  max_variants_per_hypothesis: 2
+  max_plan_rounds: 2
+  max_repairs: 2
   holdout_corr_threshold: 0.95
   approval_ttl_hours: 168
+
+critic:
+  coverage_min: 0.6
+  max_abs_corr: 0.7
+  p_holm_max: 0.05
+  q_bh_max: 0.10
+  dsr_min: 0.95
+  turnover_max: 0.5
+  sector_share_max: 0.5
 
 guards:
   daily_trial_cap: 200

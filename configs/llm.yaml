@@ -1,0 +1,199 @@
+# LLM Router 默认配置（对应 llm-router.md §4.2，ADR-0005 / ADR-0008）
+version: 1
+
+cache:
+  mode: readwrite
+  backend: file
+  file_dir: .cache/llm
+
+budget:
+  run_usd: 0.50
+  daily_usd: 5.00
+  daily_tz: Asia/Shanghai
+  report_reserve_usd: 0.05
+  fallback_run_usd: 0.30
+  warn_ratio: 0.8
+
+providers:
+  deepseek:
+    sdk: openai
+    base_url: https://api.deepseek.com
+    beta_base_url: https://api.deepseek.com/beta
+    api_key_env: DEEPSEEK_API_KEY
+    proxy: none
+    timeout_s: 180
+    max_retries: 2
+  anthropic:
+    sdk: anthropic
+    api_key_env: ANTHROPIC_API_KEY
+    proxy: env
+    timeout_s: 300
+    max_retries: 2
+  ollama:
+    sdk: openai
+    base_url: http://localhost:11434/v1
+    api_key_literal: ollama
+    proxy: none
+    timeout_s: 300
+    max_retries: 0
+  fake:
+    script_dir: tests/agent/scripts
+
+pricing_schemes:
+  deepseek_peak:
+    tz: UTC
+    peak_windows:
+      - {days: [mon, tue, wed, thu, fri], start: "01:00", end: "04:00"}
+      - {days: [mon, tue, wed, thu, fri], start: "06:00", end: "10:00"}
+    off_peak_on: cn_statutory_holidays
+    holiday_source: calendar
+    holiday_overrides: []
+    unknown_holiday_policy: peak
+    straddle_policy: peak_if_any
+  flat: {}
+
+models:
+  deepseek-v4-pro:
+    provider: deepseek
+    version: DeepSeek-V4-Pro-0813
+    context: 1000000
+    max_output: 384000
+    features: [json_object, tools, strict_tools, thinking]
+    release_date: 2026-08-13
+    knowledge_cutoff: null
+    cutoff_source: release_date
+    pricing:
+      scheme: deepseek_peak
+      cache_hit: [0.044, 0.022]
+      cache_miss: [1.32, 0.66]
+      output: [3.96, 1.98]
+  deepseek-flash:
+    provider: deepseek
+    version: DeepSeek-V4.1-Flash-1017
+    context: 1000000
+    max_output: 384000
+    features: [json_object, tools, strict_tools, thinking]
+    release_date: 2026-10-17
+    knowledge_cutoff: null
+    cutoff_source: release_date
+    pricing:
+      scheme: deepseek_peak
+      cache_hit: [0.006, 0.003]
+      cache_miss: [0.30, 0.15]
+      output: [1.20, 0.60]
+  claude-opus-5:
+    provider: anthropic
+    context: 1000000
+    max_output: 128000
+    features: [native_structured, tools, strict_tools, adaptive_thinking]
+    release_date: 2026-07-24
+    knowledge_cutoff: 2026-05-31
+    cutoff_source: vendor_training_cutoff
+    pricing:
+      scheme: flat
+      input: 5.00
+      output: 25.00
+      cache_read: 0.50
+      cache_write_5m: 6.25
+  claude-sonnet-5:
+    provider: anthropic
+    context: 1000000
+    max_output: 128000
+    features: [native_structured, tools, strict_tools, adaptive_thinking]
+    release_date: 2026-06-30
+    knowledge_cutoff: 2026-01-31
+    cutoff_source: vendor_training_cutoff
+    pricing:
+      scheme: flat
+      input: 2.00
+      output: 10.00
+      cache_read: 0.20
+      cache_write_5m: 2.50
+  claude-haiku-4-5:
+    provider: anthropic
+    context: 200000
+    max_output: 64000
+    features: [native_structured, tools, strict_tools, budget_thinking]
+    release_date: 2025-10-15
+    knowledge_cutoff: 2025-07-31
+    cutoff_source: vendor_training_cutoff
+    pricing:
+      scheme: flat
+      input: 1.00
+      output: 5.00
+      cache_read: 0.10
+      cache_write_5m: 1.25
+  qwen3.5:
+    provider: ollama
+    context: 32768
+    max_output: 8192
+    features: [json_object, tools]
+    release_date: null
+    knowledge_cutoff: null
+    cutoff_source: unknown
+    pricing:
+      scheme: flat
+      input: 0
+      output: 0
+  scripted:
+    provider: fake
+    context: 1000000
+    max_output: 100000
+    features: [json_object, tools, strict_tools, thinking]
+    release_date: null
+    knowledge_cutoff: null
+    cutoff_source: unknown
+    pricing:
+      scheme: flat
+      input: 0
+      output: 0
+
+aliases:
+  deepseek-v4-flash:
+    target: deepseek-flash
+    warn: true
+
+forbidden_models:
+  - deepseek-chat
+  - deepseek-reasoner
+
+roles:
+  planner:
+    chain: [deepseek:deepseek-v4-pro, anthropic:claude-opus-5, ollama:qwen3.5]
+    thinking: {enabled: true, effort: high}
+    max_tokens: 16000
+    est_output_tokens: 4000
+    structured: auto
+    tool_loop: {max_steps: 6}
+  coder:
+    chain: [deepseek:deepseek-flash, deepseek:deepseek-v4-pro, ollama:qwen3.5]
+    thinking: {enabled: false}
+    temperature: 0.0
+    max_tokens: 1024
+    est_output_tokens: 300
+    structured: json_object
+  critic:
+    chain: [deepseek:deepseek-flash]
+    thinking: {enabled: false}
+    temperature: 0.0
+    max_tokens: 2048
+    est_output_tokens: 600
+    structured: json_object
+  reporter:
+    chain: [deepseek:deepseek-v4-pro, anthropic:claude-opus-5]
+    thinking: {enabled: true, effort: high}
+    max_tokens: 32000
+    est_output_tokens: 8000
+    structured: auto
+  monitor:
+    chain: [deepseek:deepseek-flash, ollama:qwen3.5]
+    thinking: {enabled: true, effort: high}
+    max_tokens: 8000
+    est_output_tokens: 2500
+    structured: json_object
+  fake:
+    chain: [fake:scripted]
+    thinking: {enabled: false}
+    max_tokens: 4096
+    est_output_tokens: 500
+    structured: json_object
