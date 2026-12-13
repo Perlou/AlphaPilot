@@ -77,6 +77,32 @@ class Settings(BaseSettings):
         default="postgresql+psycopg://ap:ap@localhost:5432/alphapilot",
         validation_alias=AliasChoices("AP_DATABASE_URL", "DATABASE_URL"),
     )
+    tools_database_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("AP_TOOLS_DATABASE_URL", "TOOLS_DATABASE_URL"),
+    )
+    pg_pool_size: int = 10
+    pg_max_overflow: int = 10
+
+    # JWT 与 Cookie（仅从环境变量或 .env 注入；支持逗号分隔多密钥轮换 "v2:secret2,v1:secret1"）
+    jwt_keys: SecretStr = Field(
+        default=SecretStr("v1:alphapilot-dev-insecure-jwt-secret-change-in-prod-32bytes"),
+        validation_alias=AliasChoices("AP_JWT_KEYS", "JWT_KEYS"),
+    )
+    access_token_ttl_s: int = 900  # 15 分钟
+    refresh_token_ttl_s: int = 7 * 86400  # 7 天
+    cookie_secure: bool = False  # 生产环境（HTTPS）设为 True
+    cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    api_host: str = "127.0.0.1"
+    api_port: int = 8000
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+
+    # Worker 参数
+    worker_concurrency: int = 4
+    worker_grace_s: int = 25
+    worker_poll_interval_s: float = 5.0
+    worker_heartbeat_s: float = 10.0
+
     deepseek_api_key: SecretStr | None = Field(default=None, validation_alias="DEEPSEEK_API_KEY")
     anthropic_api_key: SecretStr | None = Field(default=None, validation_alias="ANTHROPIC_API_KEY")
 

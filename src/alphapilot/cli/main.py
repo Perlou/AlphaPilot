@@ -11,10 +11,13 @@ from typing import Annotated
 import typer
 
 from alphapilot import __version__
+from alphapilot.cli.admin import apikey_app, audit_app, db_app, runs_app, user_app
 from alphapilot.cli.backtest import backtest_app
 from alphapilot.cli.data import data_app
 from alphapilot.cli.mcp import mcp_app
 from alphapilot.cli.research import cmd_research
+from alphapilot.cli.review import review_app
+from alphapilot.cli.serve import cmd_serve, cmd_worker
 from alphapilot.core.errors import AlphaPilotError, GuardrailError
 from alphapilot.core.logging import configure_logging
 from alphapilot.core.runtime import configure_threads
@@ -31,7 +34,15 @@ app = typer.Typer(
 app.add_typer(data_app, name="data")
 app.add_typer(backtest_app, name="backtest")
 app.add_typer(mcp_app, name="mcp")
+app.add_typer(db_app, name="db")
+app.add_typer(user_app, name="user")
+app.add_typer(apikey_app, name="apikey")
+app.add_typer(audit_app, name="audit")
+app.add_typer(runs_app, name="runs")
+app.add_typer(review_app, name="review")
 app.command("research")(cmd_research)
+app.command("serve")(cmd_serve)
+app.command("worker")(cmd_worker)
 
 
 @app.callback()

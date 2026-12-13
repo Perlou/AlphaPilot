@@ -291,12 +291,21 @@ def make_gate_register_node(deps: NodeDeps) -> Callable[[ResearchState], Corouti
             for c in reg_cands[:5]
         ]
 
+        payload = build_interrupt_payload(state, deps, gate="register")
         tctx = deps.tool_ctx(
             run_id=run_id,
             node="gate_register",
             profile="research",
             horizon=cfg.horizon,
             sample_every=cfg.sample_every,
+            extra_approval_payload={
+                "report_md": payload.report_md,
+                "holdout_results": payload.holdout_results,
+                "snapshot": payload.snapshot,
+                "contamination": payload.contamination,
+                "budget": payload.budget,
+                "expires_at": payload.expires_at,
+            },
         )
         prop_res = deps.gateway.call_or_raise(
             "registry.propose",
@@ -305,22 +314,6 @@ def make_gate_register_node(deps: NodeDeps) -> Callable[[ResearchState], Corouti
         )
         assert prop_res.data is not None  # noqa: S101
         apv_id = str(prop_res.data["approval_id"])
-
-        # 仅在审批仍为 pending 时补全卡片上下文（保留 factor_id/suggested_name，不改动已决审批与 factors）
-        payload = build_interrupt_payload(state, deps, gate="register")
-        cur_apv = deps.stores.approvals.get(apv_id)
-        assert cur_apv is not None  # noqa: S101
-        if cur_apv.status == "pending":
-            cur_apv.payload["report_md"] = payload.report_md
-            cur_apv.payload["holdout_results"] = payload.holdout_results
-            cur_apv.payload["snapshot"] = payload.snapshot
-            cur_apv.payload["contamination"] = payload.contamination
-            cur_apv.payload["budget"] = payload.budget
-            cur_apv.payload["expires_at"] = payload.expires_at
-            # 为每条 candidate 补充 approvable=True 标记
-            for c_item in cur_apv.payload.get("candidates", []):
-                if isinstance(c_item, dict):
-                    c_item.setdefault("approvable", True)
 
         resume_raw = interrupt({"gate": "register", "approval_id": apv_id, **payload.model_dump()})
 

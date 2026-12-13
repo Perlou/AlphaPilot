@@ -158,19 +158,24 @@ def _run_registry_propose(ctx: ToolContext, params: RegistryProposeIn) -> ToolRe
             "suggested_name": fac.name,
             "expr": fac.expr,
             "rationale": fac.rationale,
+            "approvable": True,
         }
         for fac in created_factors
     ]
+    full_payload: dict[str, Any] = {
+        "kind": "register",
+        "report_id": params.report_id,
+        "is_synthetic": view.is_synthetic,
+        "candidates": candidates_payload,
+    }
+    if ctx.extra_approval_payload:
+        for k, v in ctx.extra_approval_payload.items():
+            full_payload.setdefault(k, v)
     approval = ctx.services.approval_reader.ensure_pending(
         run_id=ctx.run_id,
         gate="register",
         round=round_num,
-        payload={
-            "kind": "register",
-            "report_id": params.report_id,
-            "is_synthetic": view.is_synthetic,
-            "candidates": candidates_payload,
-        },
+        payload=full_payload,
     )
     return ToolResult(
         ok=True,

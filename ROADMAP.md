@@ -62,17 +62,18 @@
 
 **验收**：`AP_OFFLINE=1 uv run pytest tests/agent tests/unit/llm tests/unit/agents` 与 `make check` 全部通过；真实 DeepSeek V4 运行与两种结构化模式实测可通过 `ap research "<goal>" --interactive` 与 `scripts/verify_deepseek_structured.py` 手动触发
 
-## M4 · 持久化与服务 ⏳
+## M4 · 持久化与服务 ✅
 
-- [ ] SQLAlchemy 模型与 Alembic 迁移（全部表，含 trials 只追加的 trigger 和审计哈希链）
-- [ ] PostgresSaver（放在 `lg` schema）
-- [ ] jobs 队列（SKIP LOCKED）与 worker
-- [ ] FastAPI：runs、approvals、factors、backtests、llm usage、health
-- [ ] SSE（NOTIFY/LISTEN 加 Last-Event-ID 补发）
-- [ ] 认证：Web 端 JWT、CLI 和 MCP 用 API Key；RBAC
-- [ ] CLI：`ap serve | worker | review`
+- [x] M4 实施计划（`docs/superpowers/plans/2026-12-13-m4-persistence-api.md`）
+- [x] SQLAlchemy 2 全表模型与 Alembic 迁移（`ap` / `lg` schema、只追加触发器 `forbid_mutation`、`trials_holdout_once`、`approvals_guard`、`factors_transition`、审计哈希链触发器与离线校验器、角色与列级权限收紧）
+- [x] `AsyncPostgresSaver`（置于 `services/checkpointer.py` 满足 `R8`，表落在 `lg` schema）
+- [x] `jobs` 队列（`FOR UPDATE SKIP LOCKED`、心跳、指数退避重试、SIGTERM 优雅退出）与异步 `worker` / `reaper`
+- [x] FastAPI 薄适配层（严守 `R9`）：auth、me/api-keys、runs、approvals、factors、backtests、llm/usage、admin/*、healthz/readyz/metrics；RFC 9457、游标分页、`Idempotency-Key`、`If-Match`
+- [x] SSE（`EventHub` NOTIFY/LISTEN 唤醒 + `Last-Event-ID` 补发 + 终态 204）
+- [x] 认证与鉴权：Web 端 HS256 JWT（支持多密钥轮换 + refresh 吊销 + Cookie 双重提交 CSRF）、CLI/MCP 用 API Key（sha256）、RBAC（`researcher < approver < admin`）
+- [x] CLI：`ap serve | worker | review | db | user | apikey | audit | runs`
 
-**验收**：`make itest` 通过；用 curl 走通“创建 run → SSE → 审批 → 恢复 → 因子 approved”
+**验收**：`make check` 与真实 Postgres 16 `make itest`（I1–I6、I11、I14、I16）全通过，走通「登录 → 创建 run → Worker → SSE → 审批护栏 → 恢复 → 因子 approved → 审计链校验」完整闭环
 
 ## M5 · Web 控制台 ⏳
 
@@ -120,3 +121,4 @@
 | 2026-12-10 | 完成 M1（量化内核迁移）：`data/`、`quant/`、`trading/`、`pipeline/`、M1 CLI 与两层 golden 对拍测试全部通过验收 |
 | 2026-12-13 | 完成 M2（工具层与 MCP）：`tools/`（G1–G6 护栏、InMemoryLedger、10 research / 5 ops / 4 internal 工具）、`mcp/`（mcp 2.x `MCPServer` stdio/streamable-http、会话映射、`ap mcp serve`）与全套护栏/R10/parity 测试全部通过验收 |
 | 2026-12-13 | 完成 M3（Research Graph 最小闭环）：`llm/`（DeepSeek V4/Anthropic/Ollama/Fake Router、按时段计价、zstd 缓存、reasoning 回传）、`agents/`（11 节点 Research Graph、占位符渲染、faithfulness、ContextBuilder）、`services/approvals.py`、`ap research --interactive` 与 A1–A10 全套 agent 测试全部通过验收 |
+| 2026-12-13 | 完成 M4（持久化与服务）：SQLAlchemy 2 全表与 Alembic 初始迁移（`ap`/`lg` schema、只追加 trigger、审计哈希链、角色列权限）、`AsyncPostgresSaver`、`PgLedger`/`PgStores`、`jobs` 队列与异步 Worker/Reaper、FastAPI 薄适配层与 `EventHub` SSE、JWT/CSRF/API Key/RBAC、服务端 CLI，全套单元测试与真实 Postgres 16 集成测试（I1–I6、I11、I14、I16）全部通过 |

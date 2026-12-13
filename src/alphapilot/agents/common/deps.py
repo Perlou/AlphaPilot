@@ -10,9 +10,41 @@ from alphapilot.core.clock import Clock, SystemClock
 from alphapilot.core.errors import AlphaPilotError
 from alphapilot.llm.config import LLMConfig
 from alphapilot.llm.router import LLMRouter
-from alphapilot.tools.context import Actor, BudgetView, ToolContext, ToolServices
+from alphapilot.tools.context import (
+    Actor,
+    ApprovalReader,
+    AuditSink,
+    BacktestRepository,
+    BudgetView,
+    EventSink,
+    FactorRepository,
+    ToolContext,
+    ToolServices,
+)
 from alphapilot.tools.gateway import InProcessGateway
-from alphapilot.tools.memory_store import InMemoryStores
+from alphapilot.tools.ledger import TrialLedger
+
+
+class StoresBundle(Protocol):
+    """Research Graph 所需的仓储协议集合（内存实现与 Postgres 实现均满足）。"""
+
+    @property
+    def ledger(self) -> TrialLedger: ...
+
+    @property
+    def approvals(self) -> ApprovalReader: ...
+
+    @property
+    def factors(self) -> FactorRepository: ...
+
+    @property
+    def backtests(self) -> BacktestRepository: ...
+
+    @property
+    def events(self) -> EventSink: ...
+
+    @property
+    def audit(self) -> AuditSink: ...
 
 
 class RunCancelled(AlphaPilotError):
@@ -60,7 +92,7 @@ class NodeDeps:
 
     gateway: InProcessGateway
     router: LLMRouter
-    stores: InMemoryStores
+    stores: StoresBundle
     services: ToolServices
     split_obj: Any  # quant.research.splits.SampleSplit（由组合根注入，保持 agents 不 import quant，遵守 R6）
     snapshot_id: str
@@ -94,6 +126,7 @@ class NodeDeps:
         holdout_limit: int = 2,
         holdout_corr_threshold: float = 0.95,
         idempotency_key: str | None = None,
+        extra_approval_payload: dict[str, Any] | None = None,
     ) -> ToolContext:
         used, limit = self.stores.ledger.run_usage(run_id)
         return ToolContext(
@@ -118,6 +151,7 @@ class NodeDeps:
             holdout_corr_threshold=holdout_corr_threshold,
             strict_redaction=self.strict_redaction,
             node=node,
+            extra_approval_payload=extra_approval_payload,
         )
 
     def emit(self, *, run_id: str, node: str, event_type: str, payload: dict[str, Any]) -> None:

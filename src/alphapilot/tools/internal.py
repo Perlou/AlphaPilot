@@ -177,6 +177,12 @@ def _run_holdout_evaluate(ctx: ToolContext, params: HoldoutEvaluateIn) -> ToolRe
         n_periods=n_periods_i,
         evidence_level="PSEUDO_OOS",
         contamination=contamination,
+        extra={
+            "approval_id": params.approval_id,
+            "parent_trial_id": is_rec.trial_id,
+            "actor": ctx.actor.id,
+            "api_key_id": ctx.actor.api_key_id,
+        },
     )
     tid = ctx.ledger.append(rec, res, idem_key)
     return ToolResult(

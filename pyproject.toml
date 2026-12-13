@@ -6,24 +6,33 @@ readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
   "akshare>=1.20.0",
+  "alembic>=1.14.0",
   "anthropic>=2.20.0",
+  "argon2-cffi>=23.1.0",
   "duckdb>=2.0.0",
+  "fastapi>=0.115.0",
   "langgraph>=1.3.3",
+  "langgraph-checkpoint-postgres>=2.0.0",
   "mcp[cli]>=2.3,<3",
   "numpy>=2.5.4",
   "openai>=3.68.0",
   "pandas>=3.1.1",
+  "prometheus-client>=0.21.0",
+  "psycopg[binary,pool]>=3.2.0",
   "pyarrow>=26.0.1",
   "pydantic>=2.14",
   "pydantic-settings>=2.16.2",
+  "pyjwt>=2.9.0",
   "python-ulid>=4.1.0",
   "pyyaml>=6.0.2",
   "scikit-learn>=1.9.1",
   "scipy>=1.18.1",
+  "sqlalchemy[asyncio]>=2.0.36",
   "statsmodels>=0.15.0",
   "structlog>=26.1.0",
   "typer>=0.28.0",
   "tzdata>=2025.2",
+  "uvicorn[standard]>=0.32.0",
 ]
 
 [project.scripts]
@@ -135,9 +144,10 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101", "PLR2004", "ARG001", "T20"]
+"tests/**" = ["S101", "S105", "S106", "PLR2004", "ARG001", "T20"]
 "scripts/**" = ["T20", "INP001"]
-"src/alphapilot/cli/**" = ["T20"]
+"src/alphapilot/cli/**" = ["T20", "PLR0917"]
+"src/alphapilot/api/routes/**" = ["PLR0917"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"
@@ -230,6 +240,17 @@ name = "R7 每日流水线中没有 LLM"
 type = "forbidden"
 source_modules = ["alphapilot.pipeline"]
 forbidden_modules = ["alphapilot.llm", "alphapilot.tools", "openai", "anthropic", "langgraph"]
+
+[[tool.importlinter.contracts]]
+name = "R8 db 不依赖内核实现与编排"
+type = "forbidden"
+source_modules = ["alphapilot.db"]
+forbidden_modules = [
+    "alphapilot.agents.*.graph",
+    "alphapilot.quant", "alphapilot.data", "alphapilot.trading",
+    "langgraph", "fastapi", "openai", "anthropic",
+]
+allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
 name = "R9 API 是薄适配层"

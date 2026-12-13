@@ -307,6 +307,8 @@ class BacktestRepository(Protocol):
 
     def save(self, record: BacktestRecord) -> BacktestRecord: ...
 
+    def get(self, backtest_id: str) -> BacktestRecord | None: ...
+
 
 class OpsDataStore(Protocol):
     """运维只读工具数据源（FORWARD / 模拟盘 / 监控）。"""
@@ -405,6 +407,7 @@ class ToolContext:
     strict_redaction: bool = False
     session_id: str | None = None
     node: str = "tool"
+    extra_approval_payload: Mapping[str, Any] | None = None
 
     def require_profile(self, allowed: frozenset[ToolProfile], tool_name: str) -> None:
         if self.profile not in allowed:

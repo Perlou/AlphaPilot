@@ -1,6 +1,6 @@
 # AlphaPilot 开发命令。依赖从清华镜像安装（见 pyproject.toml 的 [[tool.uv.index]]）。
 # 注意：命令行必须以 Tab 开头。
-.PHONY: help setup fmt lint typecheck imports test check up down
+.PHONY: help setup fmt lint typecheck imports test check up down migrate itest
 .DEFAULT_GOAL := help
 
 help: ## 列出可用命令
@@ -26,7 +26,14 @@ imports: ## 依赖方向（architecture.md §5.2）
 test: ## 默认测试集：不含 integration 与 live_llm
 	AP_OFFLINE=1 uv run pytest -n auto
 
-check: lint typecheck imports test ## M0 验收：make check && uv run ap --help
+itest: ## 集成测试（需要 Postgres 16，通过 AP_TEST_DATABASE_URL 或默认本地 Postgres）
+	uv run pytest -m integration
+
+migrate: ## 执行 Alembic 数据库迁移并初始化 LangGraph checkpointer
+	uv run ap db migrate
+	uv run ap db setup-checkpointer
+
+check: lint typecheck imports test ## 完整静态检查与离线测试集
 
 up: ## 启动 Postgres（deploy/compose.yaml）；端口冲突时用 AP_PG_PORT=5433 make up
 	docker compose -f deploy/compose.yaml up -d --wait

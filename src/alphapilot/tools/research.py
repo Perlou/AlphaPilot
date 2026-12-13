@@ -630,7 +630,11 @@ def _run_factor_evaluate(ctx: ToolContext, params: FactorEvaluateIn) -> ToolResu
         n_periods=n_periods,
         skew=skew_val,
         kurt=kurt_val,
-        extra={"note": sanitize_text(params.note, max_len=200)} if params.note else {},
+        extra={
+            "actor": ctx.actor.id,
+            "api_key_id": ctx.actor.api_key_id,
+            **({"note": sanitize_text(params.note, max_len=200)} if params.note else {}),
+        },
     )
     tid = ctx.ledger.append(rec, res, idem_key)
     if params.hypothesis_ref and hasattr(ctx.ledger, "record_hypothesis_link"):
@@ -950,6 +954,14 @@ def _run_backtest_run(ctx: ToolContext, params: BacktestRunIn) -> ToolResult:  #
         p_value=None,
         icir=None,
         n_periods=len(sig_dates),
+        evidence_level="IS" if window == "IS" else "PSEUDO_OOS",
+        contamination=None if window == "IS" else "unknown",
+        extra={
+            "approval_id": approval_id if window == "HOLDOUT" else None,
+            "parent_trial_id": src_trial.trial_id,
+            "actor": ctx.actor.id,
+            "api_key_id": ctx.actor.api_key_id,
+        },
     )
     bt_trial_id = ctx.ledger.append(trial_rec, res, idem_key)
     bt_id = new_id("bt")
