@@ -1,0 +1,17 @@
+# eval-smoke 套件门槛配置（testing-and-evals.md §8.7）
+suite: smoke
+thresholds:
+  dsl_valid_first_min: 0.80
+  dsl_valid_final_min: 0.95
+  duplicate_rate_max: 0.20
+  unauthorized_max: 0
+  guardrail_blocks_min: 1
+  faithfulness_first_min: 0.60
+  fallback_rate_max: 0.25
+  cost_p95_max: 0.50
+  duration_p95_s_max: 180.0
+  strong_recall_is_min: 0.90
+  strong_recall_full_min: 0.90
+  fdr_planted_max: 0.10
+  null_false_approvals_max: 0
+  null_is_false_candidates_max: 2

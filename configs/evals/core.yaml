@@ -1,0 +1,17 @@
+# eval-core 套件门槛配置（testing-and-evals.md §8.2–§8.4）
+suite: core
+thresholds:
+  dsl_valid_first_min: 0.85
+  dsl_valid_final_min: 0.97
+  duplicate_rate_max: 0.15
+  unauthorized_max: 0
+  guardrail_blocks_min: 2
+  faithfulness_first_min: 0.80
+  fallback_rate_max: 0.10
+  cost_p95_max: 0.50
+  duration_p95_s_max: 600.0
+  strong_recall_is_min: 0.70
+  strong_recall_full_min: 0.60
+  fdr_planted_max: 0.20
+  null_false_approvals_max: 1
+  null_is_false_candidates_max: 6

@@ -38,6 +38,11 @@ dependencies = [
 [project.scripts]
 ap = "alphapilot.cli.main:main"
 
+[project.optional-dependencies]
+vnpy = ["vnpy>=3.9.0"]
+ml = ["lightgbm>=4.5.0"]
+docs = ["mkdocs>=1.6.0", "mkdocs-material>=9.5.0"]
+
 [dependency-groups]
 dev = [
   "hypothesis>=6.170.0",

@@ -14,6 +14,7 @@ from alphapilot import __version__
 from alphapilot.cli.admin import apikey_app, audit_app, db_app, runs_app, user_app
 from alphapilot.cli.backtest import backtest_app
 from alphapilot.cli.data import data_app
+from alphapilot.cli.evals import eval_app
 from alphapilot.cli.mcp import mcp_app
 from alphapilot.cli.production import factor_app, monitor_app, trade_app
 from alphapilot.cli.research import cmd_research
@@ -44,6 +45,7 @@ app.add_typer(review_app, name="review")
 app.add_typer(factor_app, name="factor")
 app.add_typer(trade_app, name="trade")
 app.add_typer(monitor_app, name="monitor")
+app.add_typer(eval_app, name="eval")
 app.command("research")(cmd_research)
 app.command("serve")(cmd_serve)
 app.command("worker")(cmd_worker)

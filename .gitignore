@@ -22,6 +22,7 @@ dist/
 # 数据湖与运行产物不入库
 /data/
 /outputs/
+/site/
 
 # 前端构建与测试产物
 web/node_modules/

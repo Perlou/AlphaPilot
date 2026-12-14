@@ -4,7 +4,7 @@
 >
 > 状态图例：✅ 完成 · 🔄 进行中 · ⏳ 未开始 · 🅾️ 可选
 
-**当前阶段：M6（生产闭环）✅ — 待确认合并后进入 M7（扩展与收尾）**
+**当前阶段：M7（扩展与收尾）✅（核心路线图 M0–M7 全部完成；M8 为可选）— 待确认合并**
 
 ---
 
@@ -99,14 +99,15 @@
 
 **验收**：离线单测 + 真实 Postgres 16 集成测试（`tests/integration/test_production_m6.py` + 既有 M4 共 8/8 通过）全部通过：promote 生成 `strategy_version`、replay 产出 NAV 且对账通过、模拟崩溃重跑幂等、P1 触发 Kill-Switch、Monitor 日报 `faithfulness` 通过且审计哈希链完整
 
-## M7 · 扩展与收尾 ⏳
+## M7 · 扩展与收尾 ✅
 
-- [ ] vnpy 适配器（`[vnpy]` extra）：对接 paper_account，CTP 和 XT 只保留接口
-- [ ] Alpha158 子集作为基线因子库
-- [ ] eval 套件：植入因子召回率、零信号面板 FDR、多模型对比
-- [ ] 文档站（mkdocs），演示脚本和演示数据
+- [x] M7 实施计划（`docs/superpowers/plans/2026-12-13-m7-extensions-and-polish.md`）
+- [x] vnpy 适配器（`[vnpy]` extra，`src/alphapilot/trading/gateways/vnpy_bridge.py`）：对接 `PaperGateway`/`PaperState` 与 `VnpyOrderEnvelope` 双向映射，CTP（`CtpGatewayInterface`）与 XT（`XtGatewayInterface`）实盘接口默认关闭并满足 `R3`（全仓库仅 `vnpy_bridge.py` 允许引用 `vnpy`）
+- [x] Alpha158 基线因子库（`src/alphapilot/quant/factors/alpha158.py`）：24 个经 DSL 编译校验、通过前视检测的经典 Alpha158 因子（`ALPHA158_DEFS`、`alpha158_specs()`、`register_alpha158()`）
+- [x] Evals 评测套件（`src/alphapilot/evals/`、`configs/evals/{smoke,core,matrix}.yaml`、`ap eval run --suite core|smoke|null-stats`）：覆盖植入强/中/弱信号面板召回率、零信号面板 FDR（Clopper-Pearson 上界）、Wilson 95% 置信区间、对抗护栏验证（`S == 0` 铁门槛）、多模型矩阵对比与严格隔离（绝不写入生产账本）
+- [x] 文档站与离线演示：`mkdocs.yml`（Material 主题，`[docs]` extra）、`docs/index.md` 与 `scripts/demo.py`（植入演示面板 + Alpha158 + 模拟盘对账 + `eval-smoke` 一键离线演示）
 
-**验收**：`ap eval run --suite core` 达到阈值；`mkdocs build` 成功
+**验收**：`AP_OFFLINE=1 uv run ap eval run --suite core --assert-thresholds` 与 `--suite smoke --assert-thresholds` 全部达标，`uv run mkdocs build` 成功，全量离线测试（370 passed）、`ruff`、`mypy` 与 `lint-imports`（11/11 KEPT）全部通过
 
 ## M8 · 另类数据 🅾️
 
@@ -128,3 +129,4 @@
 | 2026-12-13 | 完成 M4（持久化与服务）：SQLAlchemy 2 全表与 Alembic 初始迁移（`ap`/`lg` schema、只追加 trigger、审计哈希链、角色列权限）、`AsyncPostgresSaver`、`PgLedger`/`PgStores`、`jobs` 队列与异步 Worker/Reaper、FastAPI 薄适配层与 `EventHub` SSE、JWT/CSRF/API Key/RBAC、服务端 CLI，全套单元测试与真实 Postgres 16 集成测试（I1–I6、I11、I14、I16）全部通过 |
 | 2026-12-13 | 完成 M5（Web 控制台）：补齐 M5 后端运维/模拟盘/告警/通知流/路由只读接口与 OpenAPI 导出，完成 React 19 + Vite + TS strict + Tailwind v4 + TanStack Query + ECharts 前端工程、全部 9 大控制台页面、SSE 实时时间线、审批护栏交互、`ap://trial/` 报告溯源高亮、Nginx/Dockerfile 部署配置，Vitest 单测与真实 Postgres 16 + FastAPI + FakeLLM Worker 的 Playwright 端到端闭环验收全部通过 |
 | 2026-12-13 | 完成 M6（生产闭环）：实现因子上线/下线同事务生成不可变 `strategy_version`、`hs300_current` 数据刷新与偏差披露、`PaperTradingService` 持久化模拟盘/历史回放/封存窗口校验/崩溃重跑幂等与确定性 P1 Kill-Switch、`Monitor Graph`（6 动作白名单 + 日报 `faithfulness` 兜底）、交易日 16:30 `TradingScheduler`、生产 CLI 与 `docs/runbook.md`，全套离线单测与真实 Postgres 16 生产闭环集成测试全部通过 |
+| 2026-12-14 | 完成 M7（扩展与收尾）：实现 `vnpy_bridge`（`[vnpy]` extra、PaperGateway 桥接及默认关闭的 CTP/XT 接口，严守 `R3`）、Alpha158 24 因子 DSL 基线库、完整 Evals 评测框架（`ap eval run --suite core|smoke|null-stats`，含植入因子召回率、零信号 FDR、Wilson/Clopper-Pearson 统计与 `S == 0` 护栏对抗验证）、MkDocs 文档站与 `scripts/demo.py` 一键离线演示，全套离线单测、eval 门槛与 `mkdocs build` 全部通过 |

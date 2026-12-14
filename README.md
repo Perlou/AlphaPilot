@@ -3,9 +3,9 @@
 > **AI Agent 驱动、由人类把关的 A 股量化研究与交易平台**
 > Agent 当副驾驶负责研究，人当机长做决策。每个数字都由代码算出、可以溯源；每个会影响资金的决定都要经过人工审批。
 
-![status](https://img.shields.io/badge/status-M6-blue) ![python](https://img.shields.io/badge/python-3.12-blue)
+![status](https://img.shields.io/badge/status-M7-brightgreen) ![python](https://img.shields.io/badge/python-3.12-blue)
 
-> 🚧 **当前阶段：M6（生产闭环）已完成，下一步是 M7（扩展与收尾）。** 当前已打通「研究发现 → 人工审批入库与上线 → 不可变 `strategy_version`（`compile_to_factor`）→ 沪深 300 刷新 → 每日 16:30 Scheduler → 模拟盘撮合与对账（崩溃幂等 + 确定性 P1 Kill-Switch）→ Monitor Graph 日报与白名单运维建议审批 → Web 控制台」完整生产闭环，配套运维手册见 [docs/runbook.md](docs/runbook.md)。各项实现进度见 [ROADMAP.md](ROADMAP.md)。
+> ✅ **当前阶段：M0–M7 核心路线图已全部完成（M8 另类数据为可选扩展）。** 已打通「量化内核 → 工具层与 MCP → Research Graph → 持久化与服务 → Web 控制台 → 生产闭环（模拟盘对账/Kill-Switch/Monitor Graph/Scheduler）→ 扩展与收尾（`vnpy_bridge`、Alpha158 24 因子基线库、`ap eval run` 评测框架、`mkdocs` 文档站与 `scripts/demo.py` 离线演示）」。运维手册见 [docs/runbook.md](docs/runbook.md)，各项里程碑进度见 [ROADMAP.md](ROADMAP.md)。
 
 ---
 
@@ -73,6 +73,11 @@ uv run ap serve & uv run ap worker & pnpm -C web dev
 
 # 7. 在 Claude Code 中接入 MCP
 claude mcp add alphapilot -- uv run ap mcp serve --profile research
+
+# 8. 运行一键离线演示、Evals 评测套件与构建文档站
+AP_OFFLINE=1 uv run python scripts/demo.py
+AP_OFFLINE=1 uv run ap eval run --suite core --assert-thresholds
+uv run mkdocs build
 ```
 
 ## 文档导航

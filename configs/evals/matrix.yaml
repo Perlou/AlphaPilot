@@ -1,0 +1,16 @@
+# 多模型对比评测矩阵（testing-and-evals.md §8.5）
+variants:
+  default:
+    routing: configs/llm.yaml
+  ds-pro:
+    "*": deepseek:deepseek-v4-pro
+    fallback: false
+  ds-flash:
+    "*": deepseek:deepseek-flash
+    fallback: false
+  opus:
+    "*": anthropic:claude-opus-5
+    fallback: false
+  qwen:
+    "*": ollama:qwen3.5
+    fallback: false
