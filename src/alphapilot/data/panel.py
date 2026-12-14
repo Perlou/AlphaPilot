@@ -54,6 +54,7 @@ class FactorPanel:
     is_synthetic: bool = False
     notes: list[str] = field(default_factory=list)
     snapshot_id: str | None = None
+    alt_fields: dict[str, pd.DataFrame] = field(default_factory=dict)
 
     @property
     def dates(self) -> pd.DatetimeIndex:

@@ -28,6 +28,7 @@ nav:
   - 术语表: glossary.md
   - 权威规格书:
       - 设计规格书 v1.3.2: superpowers/specs/2026-11-08-alphapilot-design.md
+      - M8 另类数据规格书 v1.0: superpowers/specs/2026-12-14-m8-alternative-data-design.md
   - 详细设计:
       - 量化内核: design/quant-core.md
       - 数据模型: design/data-model.md
@@ -56,3 +57,4 @@ nav:
       - M5 Web 控制台: superpowers/plans/2026-12-13-m5-web-console.md
       - M6 生产闭环: superpowers/plans/2026-12-13-m6-production-loop.md
       - M7 扩展与收尾: superpowers/plans/2026-12-13-m7-extensions-and-polish.md
+      - M8 另类数据: superpowers/plans/2026-12-14-m8-alternative-data.md

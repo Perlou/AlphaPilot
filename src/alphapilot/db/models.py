@@ -842,3 +842,50 @@ class AuditAnchor(Base):
     chain_seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
     hash: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     exported_to: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class AltDocumentRow(Base):
+    __tablename__ = "alt_documents"
+
+    doc_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    doc_type: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    symbol: Mapped[str | None] = mapped_column(Text, nullable=True)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    timestamp_precision: Mapped[str] = mapped_column(Text, nullable=False, default="exact")
+    effective_trade_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    metadata_: Mapped[dict[str, Any]] = mapped_column("metadata", JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class AltChunkRow(Base):
+    __tablename__ = "alt_chunks"
+
+    chunk_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    doc_id: Mapped[str] = mapped_column(Text, ForeignKey("ap.alt_documents.doc_id"), nullable=False)
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    effective_trade_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    symbol: Mapped[str | None] = mapped_column(Text, nullable=True)
+    doc_type: Mapped[str] = mapped_column(Text, nullable=False)
+    is_synthetic: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class AltSentimentScoreRow(Base):
+    __tablename__ = "alt_sentiment_scores"
+
+    doc_id: Mapped[str] = mapped_column(Text, ForeignKey("ap.alt_documents.doc_id"), primary_key=True)
+    scorer_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    score: Mapped[float] = mapped_column(Double, nullable=False)
+    confidence: Mapped[float] = mapped_column(Double, nullable=False)
+    event_tags: Mapped[list[Any]] = mapped_column(JSONB, nullable=False, default=list)
+    uses_llm: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    model_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    knowledge_cutoff: Mapped[date | None] = mapped_column(Date, nullable=True)
+    scored_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())

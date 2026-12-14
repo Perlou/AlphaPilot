@@ -76,9 +76,13 @@ def test_catalog_profile_counts_and_no_internal_leak() -> None:
     res_names = {s.name for s in reg.list_tools("research")}
     ops_names = {s.name for s in reg.list_tools("ops")}
     int_names = {s.name for s in reg.list_tools("internal")}
-    assert len(res_names) == 10
-    assert len(ops_names) == 5
+    assert len(res_names) == 12
+    assert len(ops_names) == 7
     assert len(int_names) == 4
+    assert "rag.search_reports" in res_names
+    assert "alt.sentiment_summary" in res_names
+    assert "rag.search_reports" in ops_names
+    assert "alt.sentiment_summary" in ops_names
     assert "holdout.evaluate" not in res_names
     assert "holdout.evaluate" not in ops_names
     assert "registry.register" not in res_names

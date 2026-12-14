@@ -4,7 +4,7 @@
 >
 > 状态图例：✅ 完成 · 🔄 进行中 · ⏳ 未开始 · 🅾️ 可选
 
-**当前阶段：M7（扩展与收尾）✅（核心路线图 M0–M7 全部完成；M8 为可选）— 待确认合并**
+**当前阶段：M8（另类数据）✅（全部里程碑 M0–M8 全部完成）— 待确认合并**
 
 ---
 
@@ -109,11 +109,14 @@
 
 **验收**：`AP_OFFLINE=1 uv run ap eval run --suite core --assert-thresholds` 与 `--suite smoke --assert-thresholds` 全部达标，`uv run mkdocs build` 成功，全量离线测试（370 passed）、`ruff`、`mypy` 与 `lint-imports`（11/11 KEPT）全部通过
 
-## M8 · 另类数据 🅾️
+## M8 · 另类数据 ✅
 
-- [ ] 新闻和公告情绪（发布时间晚于 15:00 的算作下一个交易日）
-- [ ] 研报的 point-in-time RAG
-- [ ] 另写一份 spec
+- [x] M8 独立设计规格书（`docs/superpowers/specs/2026-12-14-m8-alternative-data-design.md`）与实施计划（`docs/superpowers/plans/2026-12-14-m8-alternative-data.md`）
+- [x] 新闻和公告情绪（15:00 Point-in-Time 对齐）：`quant/alt/{pit,sentiment,panel_align}.py` 实现 `Asia/Shanghai` 15:00 收盘顺延规则（拒绝 naive 时间、`date_only` 保守顺延）、确定性金融词典打分器 `LexiconSentimentScorer`（`uses_llm=False`）、日频宽表聚合（`news_sent`/`news_cnt`/`ann_sent`/`ann_cnt`/`alt_sent`）并接入 `FactorPanel` 与 DSL，通过截断等价与 `lookahead_test`
+- [x] 研报 Point-in-Time RAG：`quant/alt/{chunker,retriever}.py` 实现防注入清洗与可见语料动态 IDF 的 PIT-BM25 检索引擎（绝不引入外部向量库，遵守 ADR-0001）；`db/migrations/versions/20261214_0002_m8_altdata.py` 新增只追加表 `ap.alt_documents`/`ap.alt_chunks` 与 `ap.alt_sentiment_scores`；`services/altdata.py` 提供 Postgres SQL 硬截断 PIT 检索与可选离线 `LlmSentimentScorer`（强记录 `knowledge_cutoff` 与污染偏差）
+- [x] 工具层、MCP 与 CLI：`tools/alt.py` 新增 `rag.search_reports` 与 `alt.sentiment_summary`（受 G1 超界阻断、G5 脱敏与不可信文本定界保护，自动映射至 MCP）；`cli/alt.py` 新增 `ap alt ingest | score | search`
+
+**验收**：离线全量测试 **379 passed**（含 M8 单元、PIT 边界、IDF 防泄漏、植入情绪召回、零信号情绪 FDR 与 RAG 越权 `S == 0` 对抗评测）、真实 Postgres 16 集成测试 **9/9 passed**（含 `test_altdata_m8.py` 与 Alembic `0002` 往返）、`ruff`/`mypy`/`lint-imports`（11/11 KEPT）与 `mkdocs build` 全部通过
 
 ---
 
@@ -130,3 +133,4 @@
 | 2026-12-13 | 完成 M5（Web 控制台）：补齐 M5 后端运维/模拟盘/告警/通知流/路由只读接口与 OpenAPI 导出，完成 React 19 + Vite + TS strict + Tailwind v4 + TanStack Query + ECharts 前端工程、全部 9 大控制台页面、SSE 实时时间线、审批护栏交互、`ap://trial/` 报告溯源高亮、Nginx/Dockerfile 部署配置，Vitest 单测与真实 Postgres 16 + FastAPI + FakeLLM Worker 的 Playwright 端到端闭环验收全部通过 |
 | 2026-12-13 | 完成 M6（生产闭环）：实现因子上线/下线同事务生成不可变 `strategy_version`、`hs300_current` 数据刷新与偏差披露、`PaperTradingService` 持久化模拟盘/历史回放/封存窗口校验/崩溃重跑幂等与确定性 P1 Kill-Switch、`Monitor Graph`（6 动作白名单 + 日报 `faithfulness` 兜底）、交易日 16:30 `TradingScheduler`、生产 CLI 与 `docs/runbook.md`，全套离线单测与真实 Postgres 16 生产闭环集成测试全部通过 |
 | 2026-12-14 | 完成 M7（扩展与收尾）：实现 `vnpy_bridge`（`[vnpy]` extra、PaperGateway 桥接及默认关闭的 CTP/XT 接口，严守 `R3`）、Alpha158 24 因子 DSL 基线库、完整 Evals 评测框架（`ap eval run --suite core|smoke|null-stats`，含植入因子召回率、零信号 FDR、Wilson/Clopper-Pearson 统计与 `S == 0` 护栏对抗验证）、MkDocs 文档站与 `scripts/demo.py` 一键离线演示，全套离线单测、eval 门槛与 `mkdocs build` 全部通过 |
+| 2026-12-14 | 完成 M8（另类数据）：完成独立规格书 `docs/superpowers/specs/2026-12-14-m8-alternative-data-design.md`，实现 15:00 `Asia/Shanghai` Point-in-Time 对齐与截断等价校验、确定性金融词典打分器与可选离线 `LlmSentimentScorer`、5 个另类 DSL 字段融合、可见子集动态 IDF 的 PIT-BM25 研报检索引擎、Postgres 16 迁移 `0002_m8_altdata`（只追加表与 SQL PIT 检索）、`rag.search_reports`/`alt.sentiment_summary`（G1/G5 护栏与 MCP 映射）及 `ap alt` CLI，全量离线测试（379 passed）与真实 Postgres 16 集成测试（9/9 passed）全部通过 |

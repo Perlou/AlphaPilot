@@ -51,6 +51,7 @@ def slice_panel(panel: FactorPanel, *, end_date: date) -> FactorPanel:
     if not fin.empty and "ann_date" in fin.columns:
         ann = pd.to_datetime(fin["ann_date"], errors="coerce")
         fin = fin.loc[ann.isna() | (ann <= end_ts)].copy()
+    alt_sliced = {k: df.loc[idx].copy() for k, df in panel.alt_fields.items()}
     return FactorPanel(
         open=panel.open.loc[idx].copy(),
         high=panel.high.loc[idx].copy(),
@@ -67,6 +68,7 @@ def slice_panel(panel: FactorPanel, *, end_date: date) -> FactorPanel:
         is_synthetic=panel.is_synthetic,
         notes=list(panel.notes),
         snapshot_id=panel.snapshot_id,
+        alt_fields=alt_sliced,
     )
 
 
@@ -368,6 +370,21 @@ class SessionLimiter(Protocol):
     def acquire(self, *, session_id: str, counts_trial: bool) -> Callable[[], None]: ...
 
 
+class AltRagStore(Protocol):
+    """Point-in-Time 研报/公告检索引擎协议（供 rag.search_reports 工具调用，M8）。"""
+
+    def search(
+        self,
+        query: str,
+        *,
+        as_of: datetime,
+        as_of_trade_date: date | None = None,
+        symbol: str | None = None,
+        doc_types: Sequence[str] | None = None,
+        top_k: int = 5,
+    ) -> list[dict[str, Any]]: ...
+
+
 @dataclass(frozen=True)
 class ToolServices:
     """工具依赖集合（注入给 ToolContext，避免 tools 层依赖 db/services）。"""
@@ -383,6 +400,7 @@ class ToolServices:
     session_limiter: SessionLimiter | None = None
     run_kind_lookup: Callable[[str], Literal["research", "interactive"]] | None = None
     max_cutoff_lookup: Callable[[str], date | None] | None = None
+    alt_rag_store: AltRagStore | None = None
 
 
 @dataclass(frozen=True)

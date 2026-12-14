@@ -4,7 +4,10 @@ import ast
 from dataclasses import dataclass
 from typing import Final
 
-FIELDS: Final[tuple[str, ...]] = ("open", "high", "low", "close", "volume", "amount", "turnover", "vwap", "ret")
+from alphapilot.quant.alt.panel_align import ALT_DSL_FIELDS
+
+BASE_FIELDS: Final[tuple[str, ...]] = ("open", "high", "low", "close", "volume", "amount", "turnover", "vwap", "ret")
+FIELDS: Final[tuple[str, ...]] = (*BASE_FIELDS, *ALT_DSL_FIELDS)
 FIELD_SET: Final[frozenset[str]] = frozenset(FIELDS)
 MAX_WINDOW: Final[int] = 250
 MAX_NODES: Final[int] = 60

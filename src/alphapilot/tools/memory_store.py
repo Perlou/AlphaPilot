@@ -14,7 +14,10 @@ from typing import Any, Literal
 from alphapilot.core.clock import Clock, SystemClock
 from alphapilot.core.ids import new_id
 from alphapilot.data.panel import FactorPanel
+from alphapilot.quant.alt.chunker import TextChunk
+from alphapilot.quant.alt.retriever import PitBm25Retriever
 from alphapilot.tools.context import (
+    AltRagStore,
     ApprovalRecord,
     BacktestRecord,
     FactorRecord,
@@ -391,6 +394,50 @@ class InMemoryOpsDataStore:
         return self.run_reports.get(report_id)
 
 
+class InMemoryAltRagStore:
+    """内存版 Point-in-Time 研报检索仓储（封装 PitBm25Retriever，满足 AltRagStore 协议）。"""
+
+    def __init__(self, chunks: Sequence[TextChunk] = ()) -> None:
+        self._retriever = PitBm25Retriever(chunks)
+
+    def add_chunks(self, chunks: Sequence[TextChunk]) -> None:
+        self._retriever.add_chunks(chunks)
+
+    def search(
+        self,
+        query: str,
+        *,
+        as_of: datetime,
+        as_of_trade_date: date | None = None,
+        symbol: str | None = None,
+        doc_types: Sequence[str] | None = None,
+        top_k: int = 5,
+    ) -> list[dict[str, Any]]:
+        hits = self._retriever.search(
+            query,
+            as_of=as_of,
+            as_of_trade_date=as_of_trade_date,
+            symbol=symbol,
+            doc_types=doc_types,
+            top_k=top_k,
+        )
+        return [
+            {
+                "chunk_id": h.chunk_id,
+                "doc_id": h.doc_id,
+                "score": h.score,
+                "content": h.content,
+                "published_at": h.published_at.isoformat(),
+                "effective_trade_date": h.effective_trade_date.isoformat() if h.effective_trade_date else None,
+                "symbol": h.symbol,
+                "doc_type": h.doc_type,
+                "is_synthetic": h.is_synthetic,
+                "title": h.title,
+            }
+            for h in hits
+        ]
+
+
 class InMemoryStores:
     """打包 M2/M3 所需的全部内存仓储（单一状态根）。"""
 
@@ -404,6 +451,7 @@ class InMemoryStores:
         seed_factors: Sequence[FactorRecord] = (),
         ops_store: InMemoryOpsDataStore | None = None,
         session_limiter: InMemorySessionLimiter | None = None,
+        alt_rag_store: AltRagStore | None = None,
     ) -> None:
         self.clock: Clock = clock if clock is not None else SystemClock()
         self.ledger = InMemoryLedger(
@@ -419,6 +467,7 @@ class InMemoryStores:
         self.audit = InMemoryAuditSink(self.clock)
         self.ops_store = ops_store if ops_store is not None else InMemoryOpsDataStore()
         self.session_limiter = session_limiter if session_limiter is not None else InMemorySessionLimiter()
+        self.alt_rag_store: AltRagStore = alt_rag_store if alt_rag_store is not None else InMemoryAltRagStore()
         self.runs: dict[str, InteractiveRunRecord] = {}
         self.run_cutoffs: dict[str, date | None] = {}
 
@@ -492,4 +541,5 @@ class InMemoryStores:
             session_limiter=self.session_limiter,
             run_kind_lookup=_run_kind,
             max_cutoff_lookup=_max_cutoff,
+            alt_rag_store=self.alt_rag_store,
         )

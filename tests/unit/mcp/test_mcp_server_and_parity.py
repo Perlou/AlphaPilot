@@ -51,6 +51,8 @@ EXPECTED_RESEARCH_WIRES: set[str] = {
     "research_trials",
     "registry_list",
     "registry_propose",
+    "rag_search_reports",
+    "alt_sentiment_summary",
 }
 
 EXPECTED_OPS_WIRES: set[str] = {
@@ -59,6 +61,8 @@ EXPECTED_OPS_WIRES: set[str] = {
     "monitor_alerts",
     "monitor_factor_health",
     "report_verify_numbers",
+    "rag_search_reports",
+    "alt_sentiment_summary",
 }
 
 
