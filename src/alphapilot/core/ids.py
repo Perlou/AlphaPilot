@@ -8,7 +8,7 @@ from typing import Literal, get_args
 
 from ulid import ULID
 
-IdPrefix = Literal["run", "apv", "bt", "snap", "usr", "sv", "pl"]
+IdPrefix = Literal["run", "apv", "bt", "snap", "usr", "sv", "pl", "ab"]
 ID_PREFIXES: frozenset[str] = frozenset(get_args(IdPrefix))
 
 

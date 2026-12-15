@@ -17,6 +17,7 @@ from alphapilot.services.auth import AuthService, Principal, RoleName, has_role
 from alphapilot.services.catalog import AdminService, BacktestsService, FactorsService, LLMUsageService
 from alphapilot.services.errors import ForbiddenError, UnauthorizedError, ValidationServiceError
 from alphapilot.services.ops import OpsQueryService
+from alphapilot.services.paper_ab_query import PaperAbQueryService
 from alphapilot.services.runs import RunsService
 
 
@@ -37,6 +38,7 @@ class AppContainer:
     admin: AdminService
     ops: OpsQueryService
     alt: AltQueryService
+    paper_ab: PaperAbQueryService
 
 
 def get_container(request: Request) -> AppContainer:

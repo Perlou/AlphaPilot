@@ -567,6 +567,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/paper/ab": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Paper Ab Experiments */
+        get: operations["list_paper_ab_experiments_api_v1_paper_ab_get"];
+        put?: never;
+        /** Create Paper Ab Experiment */
+        post: operations["create_paper_ab_experiment_api_v1_paper_ab_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/paper/accounts": {
         parameters: {
             query?: never;
@@ -576,6 +594,23 @@ export interface paths {
         };
         /** List Paper Accounts */
         get: operations["list_paper_accounts_api_v1_paper_accounts_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/paper/compare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Compare Paper Accounts */
+        get: operations["compare_paper_accounts_api_v1_paper_compare_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -860,6 +895,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/strategy-versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Strategy Versions */
+        get: operations["list_strategy_versions_api_v1_strategy_versions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/healthz": {
         parameters: {
             query?: never;
@@ -1068,6 +1120,35 @@ export interface components {
             password: string;
             /** Username */
             username: string;
+        };
+        /** PaperAbCreateIn */
+        PaperAbCreateIn: {
+            /** Challenger Account Id */
+            challenger_account_id?: string | null;
+            /** Challenger Sv Id */
+            challenger_sv_id: string;
+            /** Champion Account Id */
+            champion_account_id?: string | null;
+            /** Champion Sv Id */
+            champion_sv_id: string;
+            /**
+             * Initial Cash
+             * @default 1000000
+             */
+            initial_cash: number;
+            /**
+             * Mode
+             * @default forward
+             * @enum {string}
+             */
+            mode: "forward" | "replay";
+            /** Name */
+            name: string;
+            /**
+             * Notes
+             * @default
+             */
+            notes: string;
         };
         /** UpdateSettingIn */
         UpdateSettingIn: {
@@ -2349,9 +2430,120 @@ export interface operations {
             };
         };
     };
+    list_paper_ab_experiments_api_v1_paper_ab_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: {
+                "X-API-Key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_paper_ab_experiment_api_v1_paper_ab_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-API-Key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PaperAbCreateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_paper_accounts_api_v1_paper_accounts_get: {
         parameters: {
             query?: never;
+            header?: {
+                "X-API-Key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    compare_paper_accounts_api_v1_paper_compare_get: {
+        parameters: {
+            query: {
+                /** @description Champion 模拟盘账户 ID */
+                a: string;
+                /** @description Challenger 模拟盘账户 ID */
+                b: string;
+                from?: string | null;
+            };
             header?: {
                 "X-API-Key"?: string | null;
             };
@@ -2966,6 +3158,41 @@ export interface operations {
     list_snapshots_api_v1_snapshots_get: {
         parameters: {
             query?: never;
+            header?: {
+                "X-API-Key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_strategy_versions_api_v1_strategy_versions_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
             header?: {
                 "X-API-Key"?: string | null;
             };

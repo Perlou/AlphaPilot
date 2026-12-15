@@ -2,6 +2,7 @@
  * 模拟盘监控页：Kill-switch 面板 + 对账 + NAV 曲线 + 持仓/订单/成交表（frontend.md §6.7）。
  */
 
+import { Lock } from "lucide-react";
 import { useState } from "react";
 import { Link, useParams } from "react-router";
 import {
@@ -25,6 +26,7 @@ import {
   StatusBadge,
 } from "../../components/common/Common";
 import { formatDateTime } from "../../lib/format";
+import { PaperAbPanel } from "./PaperAbPanel";
 
 export function PaperPage() {
   const { acct } = useParams();
@@ -42,6 +44,7 @@ export function PaperPage() {
   const engageKs = useEngageKillSwitch();
   const releaseKs = useRequestReleaseKillSwitch();
 
+  const [viewMode, setViewMode] = useState<"monitor" | "ab">("monitor");
   const [tab, setTab] = useState<"positions" | "orders" | "trades">("positions");
   const [ksModal, setKsModal] = useState<"engage" | "release" | null>(null);
   const [ksReason, setKsReason] = useState("");
@@ -85,12 +88,70 @@ export function PaperPage() {
     }
   };
 
+  const accountList = accounts?.items ?? [];
+
   return (
     <div className="space-y-4">
       <PageHeader
         title={`模拟盘 · ${accountId}`}
-        subtitle={`账户数：${accounts?.items.length ?? 0} · 所有实盘/模拟盘风控均由确定性代码执行`}
+        subtitle={`账户数：${accountList.length} · 所有实盘/模拟盘风控均由确定性代码执行`}
+        actions={
+          <div className="flex rounded-lg border border-[var(--border-1)] bg-[var(--surface-1)] p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setViewMode("monitor")}
+              className={`rounded-md px-3 py-1 font-medium ${
+                viewMode === "monitor"
+                  ? "bg-slate-900 text-white dark:bg-sky-600"
+                  : "text-[var(--ink-2)] hover:text-[var(--ink-1)]"
+              }`}
+            >
+              单账户监控
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("ab")}
+              className={`rounded-md px-3 py-1 font-medium ${
+                viewMode === "ab"
+                  ? "bg-slate-900 text-white dark:bg-sky-600"
+                  : "text-[var(--ink-2)] hover:text-[var(--ink-1)]"
+              }`}
+            >
+              多版本 A/B 对比
+            </button>
+          </div>
+        }
       />
+
+      {/* 多账户快速切换栏 */}
+      {accountList.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {accountList.map((a) => {
+            const active = viewMode === "monitor" && a.id === accountId;
+            return (
+              <Link
+                key={a.id}
+                to={`/paper/${encodeURIComponent(a.id)}`}
+                onClick={() => setViewMode("monitor")}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 transition-colors ${
+                  active
+                    ? "border-slate-900 bg-slate-900 text-white dark:border-sky-600 dark:bg-sky-600"
+                    : "border-[var(--border-1)] bg-[var(--surface-2)] text-[var(--ink-2)] hover:text-[var(--ink-1)]"
+                }`}
+              >
+                <span className="font-mono font-medium">{a.id}</span>
+                {a.strategy_version_seq !== null && <span className="opacity-80">v{a.strategy_version_seq}</span>}
+                {a.pin_strategy_version && <Lock className="h-3 w-3 opacity-80" aria-label="版本已锁定" />}
+              </Link>
+            );
+          })}
+        </div>
+      )}
+
+      {viewMode === "ab" ? (
+        <PaperAbPanel accounts={accountList} />
+      ) : (
+        <>
 
       {/* 三张状态卡片 */}
       <div className="grid gap-4 md:grid-cols-3">
@@ -335,6 +396,8 @@ export function PaperPage() {
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

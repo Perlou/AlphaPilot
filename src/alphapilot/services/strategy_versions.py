@@ -84,6 +84,32 @@ async def _load_production_factor_rows(session: AsyncSession) -> list[dict[str, 
     return out
 
 
+async def list_strategy_versions(session: AsyncSession, *, limit: int = 50) -> list[dict[str, Any]]:
+    """按版本号降序列出全部不可变策略版本。"""
+    rows = (
+        await session.execute(
+            text("SELECT * FROM ap.strategy_versions ORDER BY seq DESC LIMIT :lim"),
+            {"lim": max(1, min(limit, 200))},
+        )
+    ).all()
+    return [
+        {
+            "id": str(row.id),
+            "seq": int(row.seq),
+            "name": str(row.name),
+            "parent_id": str(row.parent_id) if row.parent_id else None,
+            "factor_set": list(row.factor_set) if isinstance(row.factor_set, list) else [],
+            "config_hash": str(row.config_hash),
+            "effective_from": row.effective_from.isoformat(),
+            "approval_id": str(row.approval_id) if row.approval_id else None,
+            "status": str(row.status),
+            "created_by": str(row.created_by),
+            "created_at": row.created_at.isoformat(),
+        }
+        for row in rows
+    ]
+
+
 async def get_active_strategy_version(session: AsyncSession) -> dict[str, Any] | None:
     """读取当前唯一活跃的策略版本。"""
     row = (await session.execute(text("SELECT * FROM ap.strategy_versions WHERE status = 'active' LIMIT 1"))).first()
@@ -260,13 +286,13 @@ async def create_strategy_version_from_production(
             {"sv": sv_id, "fid": int(item["factor_id"]), "pos": pos},
         )
 
-    # 同步更新活跃 forward 模拟盘账户指向最新策略版本
+    # 仅同步未锁定的活跃 forward 模拟盘账户（pin_strategy_version=true 保持原版本用于 A/B 对比）
     await session.execute(
         text(
             """
             UPDATE ap.paper_accounts
                SET strategy_version_id = :sv, version = version + 1, updated_at = now()
-             WHERE mode = 'forward' AND status = 'active'
+             WHERE mode = 'forward' AND status = 'active' AND NOT pin_strategy_version
             """
         ),
         {"sv": sv_id},

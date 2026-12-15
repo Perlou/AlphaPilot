@@ -22,12 +22,16 @@ import type {
   KillSwitchOut,
   LLMUsageOut,
   MeResponse,
+  PaperAbCompareOut,
+  PaperAbExperimentOut,
+  PaperAccountOut,
   Role,
   RunOut,
   RunReportOut,
   SettingItemOut,
   SnapshotOut,
   SplitOut,
+  StrategyVersionOut,
   TrialOut,
 } from "./types";
 
@@ -350,19 +354,56 @@ export function usePipelineRuns() {
 export function usePaperAccounts() {
   return useQuery({
     queryKey: qk.paper.accounts(),
-    queryFn: () =>
-      apiRequest<{
-        items: Array<{
-          id: string;
-          name: string;
-          mode: string;
-          strategy_version_id: string;
-          initial_cash: number;
-          cash: number;
-          last_trade_date: string | null;
-          status: string;
-        }>;
-      }>("/api/v1/paper/accounts"),
+    queryFn: () => apiRequest<{ items: PaperAccountOut[] }>("/api/v1/paper/accounts"),
+    staleTime: 30_000,
+  });
+}
+
+export function useStrategyVersions() {
+  return useQuery({
+    queryKey: qk.strategyVersions(),
+    queryFn: () => apiRequest<{ items: StrategyVersionOut[] }>("/api/v1/strategy-versions"),
+    staleTime: 60_000,
+  });
+}
+
+export function usePaperAbExperiments() {
+  return useQuery({
+    queryKey: qk.paper.ab(),
+    queryFn: () => apiRequest<{ items: PaperAbExperimentOut[] }>("/api/v1/paper/ab"),
+    staleTime: 30_000,
+  });
+}
+
+export function useCreatePaperAbExperiment() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: {
+      name: string;
+      champion_sv_id: string;
+      challenger_sv_id: string;
+      mode?: "forward" | "replay";
+      initial_cash?: number;
+      notes?: string;
+    }) =>
+      apiRequest<PaperAbExperimentOut>("/api/v1/paper/ab", {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: qk.paper.ab() });
+      void qc.invalidateQueries({ queryKey: qk.paper.accounts() });
+    },
+  });
+}
+
+export function usePaperCompare(accountA: string, accountB: string, from = "") {
+  const qs = new URLSearchParams({ a: accountA, b: accountB });
+  if (from.trim()) qs.set("from", from.trim());
+  return useQuery({
+    queryKey: qk.paper.compare(accountA, accountB, from),
+    queryFn: () => apiRequest<PaperAbCompareOut>(`/api/v1/paper/compare?${qs.toString()}`),
+    enabled: Boolean(accountA && accountB && accountA !== accountB),
     staleTime: 30_000,
   });
 }

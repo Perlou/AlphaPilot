@@ -659,8 +659,26 @@ class PaperAccount(Base):
     cash: Mapped[Decimal] = mapped_column(Numeric(18, 2), nullable=False)
     last_trade_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     cost_model: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    pin_strategy_version: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     status: Mapped[str] = mapped_column(Text, nullable=False, default="active")
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class PaperAbExperiment(Base):
+    __tablename__ = "paper_ab_experiments"
+
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    champion_account_id: Mapped[str] = mapped_column(Text, ForeignKey("ap.paper_accounts.id"), nullable=False)
+    challenger_account_id: Mapped[str] = mapped_column(Text, ForeignKey("ap.paper_accounts.id"), nullable=False)
+    champion_sv_id: Mapped[str] = mapped_column(Text, ForeignKey("ap.strategy_versions.id"), nullable=False)
+    challenger_sv_id: Mapped[str] = mapped_column(Text, ForeignKey("ap.strategy_versions.id"), nullable=False)
+    mode: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="active")
+    notes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_by: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 

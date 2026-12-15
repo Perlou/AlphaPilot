@@ -567,7 +567,7 @@ CI（GitHub Actions）依次运行：ruff、mypy（core、quant、tools 用 stri
 
 - [x] ~~审批人能否与发起人为同一人？~~ 已决定：默认允许并标记 `self_approved`，可以通过配置禁止（§8.5）。
 - [x] ~~外部 MCP 客户端的 trial 默认预算~~ 已决定：每个会话 20 个，每个 API key 每天 60 个。
-- [ ] 是否需要支持多个 strategy_version 并行做模拟盘（A/B 对比）？默认不支持，留到 M6 再评估。
+- [x] ~~是否需要支持多个 strategy_version 并行做模拟盘（A/B 对比）？~~ 已决定并在 M9 落地：支持基于 `pin_strategy_version` 的并行模拟盘账户与对齐共同交易日的 A/B 对比实验，详见 `docs/superpowers/specs/2026-12-15-m9-parallel-paper-ab-design.md`。
 
 ## 13. 变更记录
 

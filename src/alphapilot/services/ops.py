@@ -314,10 +314,12 @@ class OpsQueryService:
             await session.execute(
                 text(
                     """
-                    SELECT id, name, mode, strategy_version_id, initial_cash, cash,
-                           last_trade_date, status, created_at
-                      FROM ap.paper_accounts
-                     ORDER BY id ASC
+                    SELECT a.id, a.name, a.mode, a.strategy_version_id, a.initial_cash, a.cash,
+                           a.last_trade_date, a.pin_strategy_version, a.status, a.created_at,
+                           sv.seq AS strategy_version_seq, sv.name AS strategy_version_name
+                      FROM ap.paper_accounts a
+                      LEFT JOIN ap.strategy_versions sv ON sv.id = a.strategy_version_id
+                     ORDER BY CASE WHEN a.id = 'paper-main' THEN 0 ELSE 1 END, a.id ASC
                     """
                 )
             )
@@ -329,6 +331,9 @@ class OpsQueryService:
                     "name": str(r.name),
                     "mode": str(r.mode),
                     "strategy_version_id": str(r.strategy_version_id),
+                    "strategy_version_seq": int(r.strategy_version_seq) if r.strategy_version_seq is not None else None,
+                    "strategy_version_name": str(r.strategy_version_name) if r.strategy_version_name else None,
+                    "pin_strategy_version": bool(r.pin_strategy_version),
                     "initial_cash": float(r.initial_cash),
                     "cash": float(r.cash),
                     "last_trade_date": r.last_trade_date.isoformat() if r.last_trade_date else None,

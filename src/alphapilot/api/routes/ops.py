@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field
@@ -16,6 +16,17 @@ router = APIRouter(prefix="/api/v1")
 class KillSwitchActionIn(BaseModel):
     scope: str = Field(default="global", max_length=64)
     reason: str = Field(min_length=5, max_length=500)
+
+
+class PaperAbCreateIn(BaseModel):
+    name: str = Field(min_length=2, max_length=120)
+    champion_sv_id: str = Field(min_length=3, max_length=64)
+    challenger_sv_id: str = Field(min_length=3, max_length=64)
+    mode: Literal["forward", "replay"] = "forward"
+    initial_cash: float = Field(default=1_000_000.0, gt=0)
+    notes: str = Field(default="", max_length=500)
+    champion_account_id: str | None = Field(default=None, max_length=32)
+    challenger_account_id: str | None = Field(default=None, max_length=32)
 
 
 @router.get("/snapshots", tags=["snapshots"])
@@ -90,6 +101,16 @@ async def request_release_kill_switch(
     )
 
 
+@router.get("/strategy-versions", tags=["paper"])
+async def list_strategy_versions(
+    _principal: PrincipalDep,
+    session: SessionDep,
+    container: ContainerDep,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> dict[str, Any]:
+    return await container.paper_ab.list_strategy_versions(session, limit=limit)
+
+
 @router.get("/paper/accounts", tags=["paper"])
 async def list_paper_accounts(
     _principal: PrincipalDep,
@@ -97,6 +118,51 @@ async def list_paper_accounts(
     container: ContainerDep,
 ) -> dict[str, Any]:
     return await container.ops.list_paper_accounts(session)
+
+
+@router.get("/paper/ab", tags=["paper"])
+async def list_paper_ab_experiments(
+    _principal: PrincipalDep,
+    session: SessionDep,
+    container: ContainerDep,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> dict[str, Any]:
+    return await container.paper_ab.list_experiments(session, limit=limit)
+
+
+@router.post("/paper/ab", status_code=201, tags=["paper"])
+async def create_paper_ab_experiment(
+    body: PaperAbCreateIn,
+    request: Request,
+    principal: ApproverDep,
+    session: SessionDep,
+    container: ContainerDep,
+) -> dict[str, Any]:
+    return await container.paper_ab.create_experiment(
+        session,
+        name=body.name,
+        champion_sv_id=body.champion_sv_id,
+        challenger_sv_id=body.challenger_sv_id,
+        mode=body.mode,
+        initial_cash=body.initial_cash,
+        notes=body.notes,
+        principal=principal,
+        champion_account_id=body.champion_account_id,
+        challenger_account_id=body.challenger_account_id,
+        request_id=getattr(request.state, "request_id", None),
+    )
+
+
+@router.get("/paper/compare", tags=["paper"])
+async def compare_paper_accounts(
+    a: Annotated[str, Query(min_length=3, max_length=32, description="Champion 模拟盘账户 ID")],
+    b: Annotated[str, Query(min_length=3, max_length=32, description="Challenger 模拟盘账户 ID")],
+    _principal: PrincipalDep,
+    session: SessionDep,
+    container: ContainerDep,
+    since: Annotated[date | None, Query(alias="from")] = None,
+) -> dict[str, Any]:
+    return await container.paper_ab.compare_accounts(session, account_a=a, account_b=b, since=since)
 
 
 @router.get("/paper/{account_id}/nav", tags=["paper"])

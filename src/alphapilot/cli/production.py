@@ -7,7 +7,7 @@ import json
 import os
 from datetime import date
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any, Literal
 
 import typer
 from sqlalchemy import text
@@ -31,6 +31,7 @@ from alphapilot.services.auth import Principal, RoleName
 from alphapilot.services.catalog import FactorsService
 from alphapilot.services.monitor import MonitorDailyService
 from alphapilot.services.paper import PaperTradingService
+from alphapilot.services.paper_ab_query import PaperAbQueryService
 from alphapilot.worker.handlers import _build_default_providers
 
 factor_app = typer.Typer(help="因子库查询与上线/下线审批发起。", no_args_is_help=True)
@@ -326,6 +327,141 @@ def cmd_trade_paper(
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
         print(json.dumps(res, ensure_ascii=False))
+
+
+@trade_app.command("ab-create")
+def cmd_trade_ab_create(
+    ctx: typer.Context,
+    name: Annotated[str, typer.Option("--name", help="A/B 对比实验名称。")],
+    champion: Annotated[str, typer.Option("--champion", help="Champion 策略版本 ID（sv_...）。")],
+    challenger: Annotated[str, typer.Option("--challenger", help="Challenger 策略版本 ID（sv_...）。")],
+    mode: Annotated[str, typer.Option("--mode", help="模拟盘模式：forward 或 replay。")] = "forward",
+    initial_cash: Annotated[float, typer.Option("--cash", help="初始资金。")] = 1_000_000.0,
+    notes: Annotated[str, typer.Option("--notes", help="实验备注。")] = "",
+    user: Annotated[str | None, typer.Option("--user", help="操作用户（默认读 AP_LOCAL_USER）。")] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="输出 JSON。")] = False,
+) -> None:
+    """创建多 strategy_version 并行模拟盘 A/B 实验（自动创建两个版本锁定账户）。"""
+    eff_mode: Literal["forward", "replay"] = "replay" if mode == "replay" else "forward"
+
+    async def _run() -> dict[str, Any]:
+        actor = await _resolve_actor(user)
+        settings = get_settings()
+        engine = create_async_engine_ap(settings.database_url, pool_size=2)
+        sf = make_async_session_factory(engine)
+        try:
+            async with sf() as session:
+                res = await PaperAbQueryService().create_experiment(
+                    session,
+                    name=name,
+                    champion_sv_id=champion,
+                    challenger_sv_id=challenger,
+                    mode=eff_mode,
+                    initial_cash=initial_cash,
+                    notes=notes,
+                    principal=actor,
+                )
+                await session.commit()
+                return res
+        finally:
+            await engine.dispose()
+
+    res = asyncio.run(_run())
+    if _want_json(ctx, json_output):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"已创建 A/B 实验 {res['id']}：Champion={res['champion_account_id']} ({res['champion_sv_id']}) "
+            f"vs Challenger={res['challenger_account_id']} ({res['challenger_sv_id']})"
+        )
+
+
+@trade_app.command("ab-replay")
+def cmd_trade_ab_replay(
+    ctx: typer.Context,
+    exp_id: Annotated[str, typer.Option("--exp", help="A/B 实验 ID（ab_...）。")],
+    replay_spec: Annotated[str, typer.Option("--replay", help="回放区间 START:END（YYYY-MM-DD:YYYY-MM-DD）。")],
+    snapshot_id: Annotated[str | None, typer.Option("--snapshot", help="指定数据快照 ID。")] = None,
+    allow_sealed_window: Annotated[
+        bool, typer.Option("--allow-sealed-window", help="允许回放封存窗口（需 admin 角色，双版本均写审计）。")
+    ] = False,
+    synthetic: Annotated[bool, typer.Option("--synthetic", help="使用合成面板进行演示回放。")] = False,
+    lake_dir: Annotated[Path | None, typer.Option("--lake", help="数据湖根目录。")] = None,
+    user: Annotated[str | None, typer.Option("--user", help="操作用户（默认读 AP_LOCAL_USER）。")] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="输出 JSON。")] = False,
+) -> None:
+    """在相同行情快照与交易日区间上并行回放 A/B 实验的两个策略版本。"""
+    parts = replay_spec.split(":")
+    if len(parts) != 2:
+        raise AlphaPilotError("--replay 格式须为 YYYY-MM-DD:YYYY-MM-DD")
+    s_dt, e_dt = date.fromisoformat(parts[0]), date.fromisoformat(parts[1])
+    panel, eff_snap = _load_cli_panel(lake_dir=lake_dir, snapshot_id=snapshot_id, synthetic=synthetic)
+
+    async def _run() -> dict[str, Any]:
+        actor = await _resolve_actor(user)
+        settings = get_settings()
+        engine = create_async_engine_ap(settings.database_url, pool_size=2)
+        sf = make_async_session_factory(engine)
+        try:
+            async with sf() as session:
+                res = await PaperTradingService().replay_ab_experiment(
+                    session,
+                    experiment_id=exp_id,
+                    start_date=s_dt,
+                    end_date=e_dt,
+                    panel=panel,
+                    snapshot_id=eff_snap,
+                    actor=actor,
+                    allow_sealed_window=allow_sealed_window,
+                )
+                await session.commit()
+                return res
+        finally:
+            await engine.dispose()
+
+    res = asyncio.run(_run())
+    if _want_json(ctx, json_output):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(json.dumps(res, ensure_ascii=False))
+
+
+@trade_app.command("ab-compare")
+def cmd_trade_ab_compare(
+    ctx: typer.Context,
+    account_a: Annotated[str, typer.Option("--a", help="Champion 模拟盘账户 ID。")],
+    account_b: Annotated[str, typer.Option("--b", help="Challenger 模拟盘账户 ID。")],
+    since: Annotated[str | None, typer.Option("--from", help="可选起始日期 YYYY-MM-DD。")] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="输出 JSON。")] = False,
+) -> None:
+    """对齐共同交易日对比两个模拟盘账户（净值、超额 IR、配对 t 检验与小样本功效警示）。"""
+    since_dt = date.fromisoformat(since) if since else None
+
+    async def _run() -> dict[str, Any]:
+        settings = get_settings()
+        engine = create_async_engine_ap(settings.database_url, pool_size=2)
+        sf = make_async_session_factory(engine)
+        try:
+            async with sf() as session:
+                return await PaperAbQueryService().compare_accounts(
+                    session,
+                    account_a=account_a,
+                    account_b=account_b,
+                    since=since_dt,
+                )
+        finally:
+            await engine.dispose()
+
+    res = asyncio.run(_run())
+    if _want_json(ctx, json_output):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        sm = res.get("spread_metrics") or {}
+        print(
+            f"A/B 对比（{account_a} vs {account_b}）· 共同交易日 {res['n_common_days']} 天 · "
+            f"累计超额={sm.get('cum_excess_return')} · IR={sm.get('information_ratio')} · "
+            f"t={sm.get('paired_t_stat')} · p={sm.get('p_value')}"
+        )
 
 
 # ---------- ap monitor report ----------

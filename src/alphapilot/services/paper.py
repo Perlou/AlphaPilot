@@ -259,6 +259,7 @@ class PaperTradingService:
         mode: Literal["forward", "replay"] = "forward",
         strategy_version_id: str | None = None,
         initial_cash: float = 1_000_000.0,
+        pin_strategy_version: bool = False,
     ) -> dict[str, Any]:
         row = (
             await session.execute(
@@ -275,6 +276,7 @@ class PaperTradingService:
                 "initial_cash": float(row.initial_cash),
                 "cash": float(row.cash),
                 "last_trade_date": row.last_trade_date,
+                "pin_strategy_version": bool(getattr(row, "pin_strategy_version", False)),
                 "status": str(row.status),
             }
 
@@ -284,9 +286,11 @@ class PaperTradingService:
             text(
                 """
                 INSERT INTO ap.paper_accounts (
-                  id, name, mode, strategy_version_id, initial_cash, cash, cost_model, status
+                  id, name, mode, strategy_version_id, initial_cash, cash,
+                  cost_model, pin_strategy_version, status
                 ) VALUES (
-                  :id, :name, :mode, :sv, :init_cash, :init_cash, CAST(:cm AS jsonb), 'active'
+                  :id, :name, :mode, :sv, :init_cash, :init_cash,
+                  CAST(:cm AS jsonb), :pin, 'active'
                 )
                 """
             ),
@@ -297,6 +301,7 @@ class PaperTradingService:
                 "sv": sv.id,
                 "init_cash": initial_cash,
                 "cm": json.dumps(cost_json),
+                "pin": bool(pin_strategy_version),
             },
         )
         return {
@@ -307,6 +312,7 @@ class PaperTradingService:
             "initial_cash": initial_cash,
             "cash": initial_cash,
             "last_trade_date": None,
+            "pin_strategy_version": bool(pin_strategy_version),
             "status": "active",
         }
 
@@ -1175,3 +1181,72 @@ class PaperTradingService:
             if summary.kill_switch_engaged:
                 break
         return summaries
+
+    async def replay_ab_experiment(
+        self,
+        session: AsyncSession,
+        *,
+        experiment_id: str,
+        start_date: date,
+        end_date: date,
+        panel: FactorPanel,
+        snapshot_id: str,
+        actor: Principal,
+        allow_sealed_window: bool = False,
+        split_id: str | None = None,
+        rebalance_only: bool = True,
+    ) -> dict[str, Any]:
+        """在完全相同的行情快照与交易日区间上并行回放 A/B 实验的 Champion 与 Challenger 账户。"""
+        row = (
+            await session.execute(
+                text(
+                    """
+                    SELECT id, name, champion_account_id, challenger_account_id,
+                           champion_sv_id, challenger_sv_id
+                      FROM ap.paper_ab_experiments
+                     WHERE id = :eid
+                    """
+                ),
+                {"eid": experiment_id},
+            )
+        ).first()
+        if row is None:
+            raise NotFoundError(f"未找到 A/B 对照实验：{experiment_id}")
+
+        champ_days = await self.replay_range(
+            session,
+            account_id=str(row.champion_account_id),
+            start_date=start_date,
+            end_date=end_date,
+            panel=panel,
+            snapshot_id=snapshot_id,
+            actor=actor,
+            allow_sealed_window=allow_sealed_window,
+            split_id=split_id,
+            strategy_version_id=str(row.champion_sv_id),
+            rebalance_only=rebalance_only,
+        )
+        chall_days = await self.replay_range(
+            session,
+            account_id=str(row.challenger_account_id),
+            start_date=start_date,
+            end_date=end_date,
+            panel=panel,
+            snapshot_id=snapshot_id,
+            actor=actor,
+            allow_sealed_window=allow_sealed_window,
+            split_id=split_id,
+            strategy_version_id=str(row.challenger_sv_id),
+            rebalance_only=rebalance_only,
+        )
+        return {
+            "experiment_id": str(row.id),
+            "name": str(row.name),
+            "champion_account_id": str(row.champion_account_id),
+            "challenger_account_id": str(row.challenger_account_id),
+            "champion_days": len(champ_days),
+            "challenger_days": len(chall_days),
+            "champion_final_nav": champ_days[-1].nav if champ_days else 1.0,
+            "challenger_final_nav": chall_days[-1].nav if chall_days else 1.0,
+            "all_reconciled": all(r.reconciled for r in [*champ_days, *chall_days]),
+        }

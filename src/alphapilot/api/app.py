@@ -24,6 +24,7 @@ from alphapilot.services.approvals_pg import PgApprovalService
 from alphapilot.services.auth import AuthService
 from alphapilot.services.catalog import AdminService, BacktestsService, FactorsService, LLMUsageService
 from alphapilot.services.ops import OpsQueryService
+from alphapilot.services.paper_ab_query import PaperAbQueryService
 from alphapilot.services.runs import RunsService
 
 
@@ -71,6 +72,7 @@ def create_app(
         admin=AdminService(),
         ops=OpsQueryService(eff_settings),
         alt=AltQueryService(),
+        paper_ab=PaperAbQueryService(),
     )
 
     @asynccontextmanager

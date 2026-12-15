@@ -143,18 +143,33 @@ class ProductionJobHandlers:
                     },
                 )
                 if chain:
-                    await enqueue_job_async(
-                        session,
-                        kind="pipeline.daily",
-                        payload={
-                            "date": td_str,
-                            "account_id": account_id,
-                            "mode": "forward",
-                            "snapshot_id": rep.snapshot_id,
-                            "chain": True,
-                        },
-                        unique_key=f"pipeline.daily:{account_id}:{td_str}",
-                    )
+                    # M9：除主账户外，自动为全部活跃 forward 影子/A/B 模拟盘账户并行投递独立幂等流水线任务
+                    fwd_rows = (
+                        await session.execute(
+                            text(
+                                """
+                                SELECT id FROM ap.paper_accounts
+                                 WHERE mode = 'forward' AND status = 'active'
+                                 ORDER BY id ASC
+                                """
+                            )
+                        )
+                    ).all()
+                    target_accounts: list[str] = [account_id]
+                    target_accounts.extend(str(r.id) for r in fwd_rows if str(r.id) != account_id)
+                    for target_acc in target_accounts:
+                        await enqueue_job_async(
+                            session,
+                            kind="pipeline.daily",
+                            payload={
+                                "date": td_str,
+                                "account_id": target_acc,
+                                "mode": "forward",
+                                "snapshot_id": rep.snapshot_id,
+                                "chain": target_acc == account_id,
+                            },
+                            unique_key=f"pipeline.daily:{target_acc}:{td_str}",
+                        )
                 await session.commit()
 
         _LOG.info("worker.data_update.done", date=td_str, snapshot_id=rep.snapshot_id, updated=rep.symbols_updated)

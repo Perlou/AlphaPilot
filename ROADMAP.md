@@ -4,7 +4,7 @@
 >
 > 状态图例：✅ 完成 · 🔄 进行中 · ⏳ 未开始 · 🅾️ 可选
 
-**当前阶段：M0–M8 全部交付，生产部署/CI 流水线与 M8 另类数据全链路集成均已闭环**
+**当前阶段：M0–M9 全部交付（含生产部署/CI 流水线、M8 另类数据全链路集成与 M9 多策略版本并行模拟盘 A/B 对比）**
 
 ---
 
@@ -118,6 +118,15 @@
 
 **验收**：离线全量测试 **379 passed**（含 M8 单元、PIT 边界、IDF 防泄漏、植入情绪召回、零信号情绪 FDR 与 RAG 越权 `S == 0` 对抗评测）、真实 Postgres 16 集成测试 **9/9 passed**（含 `test_altdata_m8.py` 与 Alembic `0002` 往返）、`ruff`/`mypy`/`lint-imports`（11/11 KEPT）与 `mkdocs build` 全部通过
 
+## M9 · 多策略版本并行模拟盘 A/B 对比 ✅
+
+- [x] M9 独立设计规格书（`docs/superpowers/specs/2026-12-15-m9-parallel-paper-ab-design.md`）与实施计划（`docs/superpowers/plans/2026-12-15-m9-parallel-paper-ab.md`），正式关闭总规格书 §12 待定项
+- [x] 数据库迁移 `0003_m9_parallel_paper_ab`：`ap.paper_accounts.pin_strategy_version` 锁版本字段与 `ap.paper_ab_experiments` 对照实验表；`create_strategy_version_from_production` 自动跳过锁定账户
+- [x] 并行执行与 R9 安全对齐对比：`worker/production.py` 每日 `data.update` 并行扇出全部活跃 `forward` 模拟盘账户（严守 `R7` 零 LLM）；`services/paper.py` 新增 `replay_ab_experiment`（双版本同快照回放与封存窗口审计）；`services/paper_ab_query.py` 实现共同交易日交集重基准净值、超额 IR、配对 t 检验与小样本（`< 60` 天）统计功效警示
+- [x] FastAPI 路由、CLI 与 Web 控制台：新增 `/api/v1/strategy-versions`、`/api/v1/paper/ab`、`/api/v1/paper/compare` 与 `ap trade ab-create | ab-replay | ab-compare`，同步 OpenAPI 契约并在 Web 模拟盘页（`/paper`）上线多账户切换栏与「多版本 A/B 对比」面板
+
+**验收**：M9 单元测试 + 真实 Postgres 16 集成测试（含 `0003` 迁移、锁版本隔离、双版本并行回放对账与审计链校验，全量 10/10 passed）+ 前端 Vitest（9/9 passed）+ `ruff`/`mypy`/`lint-imports`（11/11 KEPT）+ OpenAPI 0 漂移 + `mkdocs build --strict` 全部通过
+
 ---
 
 ## 变更记录
@@ -136,3 +145,4 @@
 | 2026-12-14 | 完成 M8（另类数据）：完成独立规格书 `docs/superpowers/specs/2026-12-14-m8-alternative-data-design.md`，实现 15:00 `Asia/Shanghai` Point-in-Time 对齐与截断等价校验、确定性金融词典打分器与可选离线 `LlmSentimentScorer`、5 个另类 DSL 字段融合、可见子集动态 IDF 的 PIT-BM25 研报检索引擎、Postgres 16 迁移 `0002_m8_altdata`（只追加表与 SQL PIT 检索）、`rag.search_reports`/`alt.sentiment_summary`（G1/G5 护栏与 MCP 映射）及 `ap alt` CLI，全量离线测试（379 passed）与真实 Postgres 16 集成测试（9/9 passed）全部通过 |
 | 2026-12-15 | 完成生产部署编排与完整 CI 流水线：新增 `deploy/Dockerfile.api`、全栈 `deploy/compose.yaml`（`postgres`/`migrate`/`api`/`worker`/`mcp`/`web`）与 `deploy/compose.e2e.yaml`、Worker `:9101/healthz` 与 MCP `/healthz` 探针、`scripts/check_coverage.py`（`core`/`quant`/`tools` 分包 ≥ 85% 门禁）、完整 `.github/workflows/ci.yml`（含 `integration`/`web` OpenAPI drift/`docs`/`eval-smoke`/`coverage-gate`/nightly `e2e`/`eval-stats`）与月度 `vnpy-compat.yml` |
 | 2026-12-15 | 完成 M8 另类数据全链路集成：扩展 `HypothesisDraft` 与 `data.describe` 支持 5 个另类情绪字段、Research Agent `plan`/`code` 节点按需挂载 `alt.sentiment_summary` 与 `rag.search_reports`、Research/Production Worker 自动按 15:00 PIT 挂载情绪宽表（生产流水线严守 `R7` 零 LLM）与 `PgAltRagStore`、Monitor Graph 采集当日情绪证据并隔离不可信研报切片、新增严守 `R9` 的 `AltQueryService` 与 FastAPI `/api/v1/alt/*` 路由、同步 OpenAPI 契约并上线 Web 控制台「另类数据」页面（`/alt`） |
+| 2026-12-15 | 完成 M9（多策略版本并行模拟盘 A/B 对比）：关闭总规格书 §12 待定项，新增独立规格书与 Alembic 迁移 `0003_m9_parallel_paper_ab`（`pin_strategy_version` 锁版本与 `paper_ab_experiments`），实现 Worker 多账户并行扇出、双版本同快照并行回放、R9 安全共同交易日对齐统计（重基准净值、IR、配对 t 检验、`< 60` 天小样本功效警示）、FastAPI 路由、CLI（`ap trade ab-*`）与 Web 控制台 A/B 对比面板，全部单测、真实 Postgres 16 集成测试（10/10）与前端单测（9/9）通过 |

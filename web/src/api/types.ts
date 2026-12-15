@@ -367,3 +367,98 @@ export interface AltRagSearchOut {
   untrusted_notice: string;
   items: AltRagHitOut[];
 }
+
+export interface StrategyVersionOut {
+  id: string;
+  seq: number;
+  name: string;
+  parent_id: string | null;
+  factor_set: Array<Record<string, unknown>>;
+  config_hash: string;
+  effective_from: string;
+  approval_id: string | null;
+  status: string;
+  created_by: string;
+  created_at: string;
+}
+
+export interface PaperAccountOut {
+  id: string;
+  name: string;
+  mode: string;
+  strategy_version_id: string;
+  strategy_version_seq: number | null;
+  strategy_version_name: string | null;
+  pin_strategy_version: boolean;
+  initial_cash: number;
+  cash: number;
+  last_trade_date: string | null;
+  status: string;
+}
+
+export interface PaperAbExperimentOut {
+  id: string;
+  name: string;
+  champion_account_id: string;
+  challenger_account_id: string;
+  champion_sv_id: string;
+  champion_sv_seq: number;
+  champion_sv_name: string;
+  challenger_sv_id: string;
+  challenger_sv_seq: number;
+  challenger_sv_name: string;
+  mode: "forward" | "replay" | string;
+  status: string;
+  notes: string;
+  created_by: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface PaperAbLegMetrics {
+  n_days: number;
+  cum_return: number;
+  ann_return: number;
+  ann_vol: number;
+  sharpe: number | null;
+  max_drawdown: number;
+  total_fees: number;
+  avg_turnover: number | null;
+  reconciled_days: number;
+  unreconciled_days: number;
+}
+
+export interface PaperAbSpreadMetrics {
+  cum_excess_return: number;
+  ann_excess_return: number;
+  tracking_error: number;
+  information_ratio: number | null;
+  paired_t_stat: number | null;
+  p_value: number | null;
+  daily_win_rate: number | null;
+  max_drawdown_diff: number;
+  fee_diff: number;
+  n_return_obs: number;
+}
+
+export interface PaperAbSeriesPoint {
+  trade_date: string;
+  champion_nav: number;
+  challenger_nav: number;
+  spread_nav: number;
+  daily_diff: number;
+  bench_nav: number | null;
+}
+
+export interface PaperAbCompareOut {
+  champion: PaperAccountOut;
+  challenger: PaperAccountOut;
+  n_common_days: number;
+  date_start: string | null;
+  date_end: string | null;
+  champion_metrics: PaperAbLegMetrics | null;
+  challenger_metrics: PaperAbLegMetrics | null;
+  spread_metrics: PaperAbSpreadMetrics | null;
+  warnings: Array<{ code: string; message: string }>;
+  series: PaperAbSeriesPoint[];
+}

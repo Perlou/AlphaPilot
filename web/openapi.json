@@ -357,6 +357,80 @@
         "title": "LoginIn",
         "type": "object"
       },
+      "PaperAbCreateIn": {
+        "properties": {
+          "challenger_account_id": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Challenger Account Id"
+          },
+          "challenger_sv_id": {
+            "maxLength": 64,
+            "minLength": 3,
+            "title": "Challenger Sv Id",
+            "type": "string"
+          },
+          "champion_account_id": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Champion Account Id"
+          },
+          "champion_sv_id": {
+            "maxLength": 64,
+            "minLength": 3,
+            "title": "Champion Sv Id",
+            "type": "string"
+          },
+          "initial_cash": {
+            "default": 1000000.0,
+            "exclusiveMinimum": 0.0,
+            "title": "Initial Cash",
+            "type": "number"
+          },
+          "mode": {
+            "default": "forward",
+            "enum": [
+              "forward",
+              "replay"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 2,
+            "title": "Name",
+            "type": "string"
+          },
+          "notes": {
+            "default": "",
+            "maxLength": 500,
+            "title": "Notes",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "champion_sv_id",
+          "challenger_sv_id"
+        ],
+        "title": "PaperAbCreateIn",
+        "type": "object"
+      },
       "UpdateSettingIn": {
         "properties": {
           "value": {
@@ -2884,6 +2958,128 @@
         ]
       }
     },
+    "/api/v1/paper/ab": {
+      "get": {
+        "operationId": "list_paper_ab_experiments_api_v1_paper_ab_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-API-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Paper Ab Experiments Api V1 Paper Ab Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Paper Ab Experiments",
+        "tags": [
+          "paper"
+        ]
+      },
+      "post": {
+        "operationId": "create_paper_ab_experiment_api_v1_paper_ab_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-API-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PaperAbCreateIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Paper Ab Experiment Api V1 Paper Ab Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Paper Ab Experiment",
+        "tags": [
+          "paper"
+        ]
+      }
+    },
     "/api/v1/paper/accounts": {
       "get": {
         "operationId": "list_paper_accounts_api_v1_paper_accounts_get",
@@ -2930,6 +3126,100 @@
           }
         },
         "summary": "List Paper Accounts",
+        "tags": [
+          "paper"
+        ]
+      }
+    },
+    "/api/v1/paper/compare": {
+      "get": {
+        "operationId": "compare_paper_accounts_api_v1_paper_compare_get",
+        "parameters": [
+          {
+            "description": "Champion 模拟盘账户 ID",
+            "in": "query",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "description": "Champion 模拟盘账户 ID",
+              "maxLength": 32,
+              "minLength": 3,
+              "title": "A",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Challenger 模拟盘账户 ID",
+            "in": "query",
+            "name": "b",
+            "required": true,
+            "schema": {
+              "description": "Challenger 模拟盘账户 ID",
+              "maxLength": 32,
+              "minLength": 3,
+              "title": "B",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "From"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-API-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Compare Paper Accounts Api V1 Paper Compare Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Compare Paper Accounts",
         "tags": [
           "paper"
         ]
@@ -4187,6 +4477,69 @@
         "summary": "List Snapshots",
         "tags": [
           "snapshots"
+        ]
+      }
+    },
+    "/api/v1/strategy-versions": {
+      "get": {
+        "operationId": "list_strategy_versions_api_v1_strategy_versions_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-API-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Strategy Versions Api V1 Strategy Versions Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Strategy Versions",
+        "tags": [
+          "paper"
         ]
       }
     },
