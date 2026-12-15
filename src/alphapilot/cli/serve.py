@@ -80,6 +80,9 @@ async def _run_worker_async(*, concurrency: int, enable_reaper: bool, once: bool
                 grace_s=float(settings.worker_grace_s),
                 enable_reaper=enable_reaper,
                 enable_scheduler=enable_reaper,
+                health_host=settings.worker_health_host,
+                health_port=0 if once else settings.worker_health_port,
+                health_max_lag_s=settings.worker_health_max_lag_s,
             )
             if once:
                 job = await runner.process_one()

@@ -102,6 +102,9 @@ class Settings(BaseSettings):
     worker_grace_s: int = 25
     worker_poll_interval_s: float = 5.0
     worker_heartbeat_s: float = 10.0
+    worker_health_host: str = "0.0.0.0"  # noqa: S104
+    worker_health_port: int = 9101
+    worker_health_max_lag_s: float = 30.0
 
     deepseek_api_key: SecretStr | None = Field(default=None, validation_alias="DEEPSEEK_API_KEY")
     anthropic_api_key: SecretStr | None = Field(default=None, validation_alias="ANTHROPIC_API_KEY")

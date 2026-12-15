@@ -11,7 +11,9 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
-from starlette.routing import Mount
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Mount, Route
 
 from alphapilot import __version__
 from alphapilot.mcp.auth import ApiKeyMiddleware, ApiKeyRepository
@@ -101,10 +103,17 @@ def build_http_app(
     *,
     host: str = "127.0.0.1",
 ) -> Starlette:
-    """组装 streamable-http ASGI 应用（Starlette + ApiKeyMiddleware + session_manager lifespan）。"""
+    """组装 streamable-http ASGI 应用（Starlette + ApiKeyMiddleware + /healthz + session_manager lifespan）。"""
     server = build_server(profile, gw, sessions)
+
+    async def _healthz(_request: Request) -> JSONResponse:
+        return JSONResponse({"status": "ok", "service": "mcp", "profile": profile, "version": __version__})
+
     return Starlette(
-        routes=[Mount("/", app=server.streamable_http_app(host=host))],
+        routes=[
+            Route("/healthz", _healthz, methods=["GET"]),
+            Mount("/", app=server.streamable_http_app(host=host)),
+        ],
         middleware=[Middleware(ApiKeyMiddleware, repo=api_keys, profile=profile)],
         lifespan=lambda _app: server.session_manager.run(),
     )

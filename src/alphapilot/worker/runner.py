@@ -7,6 +7,7 @@ import contextlib
 import os
 import signal
 import socket
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
@@ -26,6 +27,7 @@ from alphapilot.db.jobs import (
     requeue_graceful,
     succeed_job,
 )
+from alphapilot.worker.health import WorkerHealthServer, WorkerHealthSnapshot
 from alphapilot.worker.reaper import ReaperService
 from alphapilot.worker.scheduler import TradingScheduler
 
@@ -51,6 +53,9 @@ class WorkerRunner:
         enable_reaper: bool = True,
         reaper_interval_s: float = 30.0,
         enable_scheduler: bool = False,
+        health_host: str = "0.0.0.0",  # noqa: S104
+        health_port: int = 0,
+        health_max_lag_s: float = 30.0,
     ) -> None:
         self._dsn = to_psycopg_dsn(database_url, search_path="ap,public")
         self._sf = session_factory
@@ -65,6 +70,10 @@ class WorkerRunner:
         self._reaper = ReaperService(session_factory)
         self._enable_scheduler = enable_scheduler
         self._scheduler = TradingScheduler(session_factory)
+        self._health_host = health_host
+        self._health_port = health_port
+        self._health_max_lag_s = health_max_lag_s
+        self._last_loop_tick = time.monotonic()
 
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
@@ -78,6 +87,31 @@ class WorkerRunner:
     def request_stop(self) -> None:
         self._stop.set()
         self._wake.set()
+
+    async def check_health(self) -> WorkerHealthSnapshot:
+        """评估当前 Worker 存活状态：主循环心跳在阈值内且 Postgres 可达。"""
+        age_s = max(0.0, time.monotonic() - self._last_loop_tick)
+        db_ok = True
+        detail: str | None = None
+        try:
+            async with self._sf() as session:
+                await asyncio.wait_for(session.execute(text("SELECT 1")), timeout=2.0)
+        except Exception as exc:
+            db_ok = False
+            detail = f"db_error: {exc}"
+
+        tick_ok = age_s <= self._health_max_lag_s
+        if not tick_ok and detail is None:
+            detail = f"claim_loop_stale: {age_s:.1f}s > {self._health_max_lag_s:.1f}s"
+
+        return WorkerHealthSnapshot(
+            ok=db_ok and tick_ok and not self._stop.is_set(),
+            worker_id=self.worker_id,
+            inflight=len(self._inflight),
+            last_tick_age_s=age_s,
+            db_ok=db_ok,
+            detail=detail,
+        )
 
     async def process_one(self) -> JobRecord | None:
         """同步拉取并执行单个就绪任务（供测试与一次性排空队列使用）。"""
@@ -221,6 +255,27 @@ class WorkerRunner:
 
         self._inflight[job.id] = asyncio.create_task(_runner(), name=f"job-{job.id}")
 
+    async def _shutdown_background(
+        self,
+        *,
+        health_server: WorkerHealthServer | None,
+        bg_tasks: Sequence[asyncio.Task[Any] | None],
+    ) -> None:
+        if health_server is not None:
+            await health_server.close()
+        for task in bg_tasks:
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        if self._inflight:
+            _LOG.info("worker.draining", inflight=len(self._inflight), grace_s=self._grace_s)
+            _done, pending = await asyncio.wait(self._inflight.values(), timeout=self._grace_s)
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
     async def run_forever(self, *, install_signals: bool = True) -> None:
         """启动 Worker 主循环，直到收到停止信号并优雅退出。"""
         if install_signals:
@@ -228,6 +283,15 @@ class WorkerRunner:
             for sig in (signal.SIGTERM, signal.SIGINT):
                 with contextlib.suppress(NotImplementedError):
                     loop.add_signal_handler(sig, self.request_stop)
+
+        health_server: WorkerHealthServer | None = None
+        if self._health_port > 0:
+            health_server = WorkerHealthServer(
+                host=self._health_host,
+                port=self._health_port,
+                check_fn=self.check_health,
+            )
+            await health_server.start()
 
         listen_task = asyncio.create_task(self._listen_jobs_loop(), name="worker-listen")
         reaper_task = asyncio.create_task(self._reaper_loop(), name="worker-reaper") if self._enable_reaper else None
@@ -237,9 +301,11 @@ class WorkerRunner:
             else None
         )
 
+        self._last_loop_tick = time.monotonic()
         _LOG.info("worker.started", worker_id=self.worker_id, concurrency=self._concurrency)
         try:
             while not self._stop.is_set():
+                self._last_loop_tick = time.monotonic()
                 await self._sem.acquire()
                 if self._stop.is_set():
                     self._sem.release()
@@ -248,6 +314,7 @@ class WorkerRunner:
                 async with self._sf() as session:
                     job = await claim_next_job(session, worker_id=self.worker_id, kinds=self.supported_kinds)
                     await session.commit()
+                self._last_loop_tick = time.monotonic()
 
                 if job is not None:
                     self._spawn_job(job)
@@ -258,24 +325,8 @@ class WorkerRunner:
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._wake.wait(), timeout=self._poll_interval_s)
         finally:
-            listen_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await listen_task
-            if reaper_task is not None:
-                reaper_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await reaper_task
-            if sched_task is not None:
-                sched_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await sched_task
-
-            if self._inflight:
-                _LOG.info("worker.draining", inflight=len(self._inflight), grace_s=self._grace_s)
-                done, pending = await asyncio.wait(self._inflight.values(), timeout=self._grace_s)
-                _ = done
-                for t in pending:
-                    t.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
+            await self._shutdown_background(
+                health_server=health_server,
+                bg_tasks=(listen_task, reaper_task, sched_task),
+            )
             _LOG.info("worker.stopped", worker_id=self.worker_id)

@@ -14,6 +14,7 @@ import os
 from typing import Any
 
 import uvicorn
+from pydantic import SecretStr
 from tests.agent.conftest import compliant_report_draft, make_planted_panel
 from tests.integration.conftest import seed_snapshot_and_split, seed_users
 
@@ -77,12 +78,15 @@ def _e2e_fake_script() -> FakeScript:
     )
 
 
-async def _run(port: int) -> None:
-    db_url = os.environ["DATABASE_URL"]
+async def _run(host: str, port: int) -> None:
+    db_url = os.environ.get("AP_DATABASE_URL") or os.environ["DATABASE_URL"]
+    raw_jwt = os.environ.get("E2E_JWT_SECRET", "m5-e2e-jwt-secret-key-at-least-32-bytes-long")
+    jwt_keys = raw_jwt if ":" in raw_jwt else f"v1:{raw_jwt}"
     settings = Settings(
+        env="test",
         database_url=db_url,
-        jwt_secret=os.environ.get("E2E_JWT_SECRET", "m5-e2e-jwt-secret-key-at-least-32-bytes-long"),
-        allow_self_approve=True,
+        jwt_keys=SecretStr(jwt_keys),
+        offline=True,
         cookie_secure=False,
     )
     snap_id, _split_id = seed_snapshot_and_split(db_url, is_synthetic=True)
@@ -133,9 +137,9 @@ async def _run(port: int) -> None:
                     await asyncio.sleep(0.5)
 
         worker_task = asyncio.create_task(_worker_loop())
-        config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+        config = uvicorn.Config(app, host=host, port=port, log_level="warning")
         server = uvicorn.Server(config)
-        print(f"[e2e-backend] listening on http://127.0.0.1:{port} (snap={snap_id})", flush=True)
+        print(f"[e2e-backend] listening on http://{host}:{port} (snap={snap_id})", flush=True)
         try:
             await server.serve()
         finally:
@@ -149,9 +153,10 @@ async def _run(port: int) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18000)
     args = parser.parse_args()
-    asyncio.run(_run(args.port))
+    asyncio.run(_run(args.host, args.port))
 
 
 if __name__ == "__main__":

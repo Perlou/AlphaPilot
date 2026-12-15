@@ -1,0 +1,66 @@
+# AlphaPilot 后端运行镜像（API / Worker / Migrate / MCP 共用，architecture.md §6.1）
+# 多阶段构建：基于 uv 0.11.7 + Python 3.12-slim，锁定 uv.lock。
+# - 默认最终阶段为 `runtime`（仅生产依赖，非 root 用户）。
+# - `e2e` 阶段仅供 deploy/compose.e2e.yaml 通过 `target: e2e` 使用（默认构建不会执行）。
+
+FROM ghcr.io/astral-sh/uv:0.11.7 AS uv_bin
+
+FROM python:3.12-slim AS builder
+COPY --from=uv_bin /uv /uvx /bin/
+
+WORKDIR /app
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never
+
+# 先仅拷贝依赖清单安装第三方依赖，最大化层缓存命中
+COPY pyproject.toml uv.lock README.md ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+# 拷贝源码与配置并安装项目本身
+COPY src ./src
+COPY alembic.ini ./
+COPY configs ./configs
+RUN uv sync --frozen --no-dev
+
+FROM builder AS e2e
+COPY scripts ./scripts
+COPY tests ./tests
+RUN uv sync --frozen --group dev
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONPATH="/app" \
+    PYTHONUNBUFFERED=1 \
+    TZ=UTC \
+    AP_CONFIG_DIR=/app/configs \
+    AP_LAKE_DIR=/data/lake \
+    AP_OUTPUTS_DIR=/data/outputs
+EXPOSE 8000
+CMD ["python", "scripts/e2e_backend.py", "--host", "0.0.0.0", "--port", "8000"]
+
+FROM python:3.12-slim AS runtime
+WORKDIR /app
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system alphapilot \
+    && useradd --system --gid alphapilot --create-home alphapilot \
+    && mkdir -p /data/lake /data/outputs \
+    && chown -R alphapilot:alphapilot /app /data
+
+COPY --from=builder --chown=alphapilot:alphapilot /app/.venv /app/.venv
+COPY --from=builder --chown=alphapilot:alphapilot /app/alembic.ini /app/alembic.ini
+COPY --from=builder --chown=alphapilot:alphapilot /app/configs /app/configs
+
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    TZ=UTC \
+    AP_CONFIG_DIR=/app/configs \
+    AP_LAKE_DIR=/data/lake \
+    AP_OUTPUTS_DIR=/data/outputs
+
+USER alphapilot
+
+EXPOSE 8000 9101 8765
+CMD ["ap", "serve", "--host", "0.0.0.0", "--port", "8000"]

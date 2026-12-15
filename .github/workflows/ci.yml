@@ -1,20 +1,29 @@
-# M0 只有 lint、typecheck、test；integration、web、eval-smoke、coverage-gate 随后续里程碑加入（testing-and-evals.md §9）。
-# setup-uv 从 v8 起不再发布 v10 这样的浮动 tag，必须写完整版本；uv 版本与生成 uv.lock 的版本一致。
+# AlphaPilot 完整 CI 流水线（spec §9、testing-and-evals.md §9）。
+# 必需检查：lint、typecheck、test、integration、web、docs、eval-smoke、coverage-gate。
+# 定时/手动/标签触发：e2e（compose 全栈 + Playwright）、eval-stats（null-stats 套件）。
 name: ci
 on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: "0 18 * * *" # 每天 02:00（Asia/Shanghai）
   workflow_dispatch:
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
+
 env:
   AP_OFFLINE: "1"
+  AP_LLM_CACHE: "off"
   PYTHONHASHSEED: "0"
+  UV_FROZEN: "1"
   TZ: UTC
+  HYPOTHESIS_PROFILE: ci
 
 jobs:
   lint:
@@ -42,6 +51,11 @@ jobs:
           python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: uv.lock
+      - uses: actions/cache@v4
+        with:
+          path: .mypy_cache
+          key: mypy-${{ hashFiles('uv.lock') }}-${{ github.sha }}
+          restore-keys: mypy-${{ hashFiles('uv.lock') }}-
       - run: uv sync --locked --all-groups
       - run: uv run mypy
 
@@ -56,4 +70,202 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - run: uv sync --locked --all-groups
-      - run: uv run pytest -n auto --cov --cov-report=term-missing:skip-covered
+      - name: unit + golden + agent + evals
+        run: >
+          uv run pytest tests/unit tests/golden tests/agent tests/evals -n auto
+          --cov --cov-branch --cov-report=xml:coverage-unit.xml --junitxml=junit-unit.xml
+        env:
+          COVERAGE_FILE: .coverage.unit
+      - name: 分包覆盖率门槛（core、quant、tools ≥ 85%）
+        run: >
+          uv run python scripts/check_coverage.py coverage-unit.xml
+          --package core=85 --package quant=85 --package tools=85
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cov-unit
+          path: |
+            .coverage.unit
+            coverage-unit.xml
+            junit-unit.xml
+          include-hidden-files: true
+
+  integration:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ap
+          POSTGRES_PASSWORD: ap
+          POSTGRES_DB: ap_test
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U ap -d ap_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      AP_TEST_DATABASE_URL: postgresql+psycopg://ap:ap@localhost:5432/ap_test
+      AP_OFFLINE: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.11.7"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --all-groups
+      - name: Postgres 16 integration tests
+        run: uv run pytest -m integration --cov --cov-branch --junitxml=junit-int.xml
+        env:
+          COVERAGE_FILE: .coverage.int
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cov-int
+          path: |
+            .coverage.int
+            junit-int.xml
+          include-hidden-files: true
+
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.11.7"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --all-groups
+      - run: pnpm -C web install --frozen-lockfile
+      - run: pnpm -C web typecheck
+      - run: pnpm -C web test
+      - run: pnpm -C web build
+      - name: OpenAPI drift check
+        run: |
+          make openapi
+          git diff --exit-code -- web/openapi.json web/src/api/schema.gen.ts \
+            || { echo "::error::OpenAPI 已变更但生成物未提交，请运行 make openapi"; exit 1; }
+
+  docs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.11.7"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --extra docs
+      - run: uv run mkdocs build --strict
+
+  eval-smoke:
+    needs: [test]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.11.7"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --all-groups
+      - run: uv run ap eval run --suite smoke --assert-thresholds --out outputs/evals/ci
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-smoke
+          path: outputs/evals/ci
+
+  coverage-gate:
+    needs: [test, integration]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.11.7"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --all-groups
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cov-*
+          merge-multiple: true
+      - run: |
+          uv run coverage combine .coverage.unit .coverage.int
+          uv run coverage report --fail-under=75
+
+  e2e:
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      contains(github.event.pull_request.labels.*.name, 'e2e')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm -C web install --frozen-lockfile
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: pw-${{ hashFiles('web/pnpm-lock.yaml') }}
+      - run: pnpm -C web exec playwright install --with-deps chromium
+      - run: docker compose -f deploy/compose.yaml -f deploy/compose.e2e.yaml up -d --build --wait
+      - run: E2E_BASE_URL=http://127.0.0.1:8080 pnpm -C web e2e
+      - if: failure()
+        run: docker compose -f deploy/compose.yaml -f deploy/compose.e2e.yaml logs > compose.log
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: e2e-artifacts
+          path: |
+            web/test-results
+            web/playwright-report
+            compose.log
+      - if: always()
+        run: docker compose -f deploy/compose.yaml -f deploy/compose.e2e.yaml down -v
+
+  eval-stats:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.11.7"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --all-groups
+      - run: uv run ap eval run --suite null-stats --assert-thresholds --out outputs/evals/nightly
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-stats
+          path: outputs/evals/nightly

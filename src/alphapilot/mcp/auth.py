@@ -109,6 +109,10 @@ class ApiKeyMiddleware(BaseHTTPMiddleware):
         self._profile = profile
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+        # 仅放行只读容器存活探针 /healthz，其余所有路径均强制校验 API Key
+        if request.method == "GET" and request.url.path == "/healthz":
+            return await call_next(request)
+
         raw_key = _extract_raw_key(request)
         if not raw_key:
             return JSONResponse({"error": "unauthorized"}, status_code=401)

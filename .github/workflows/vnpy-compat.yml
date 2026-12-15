@@ -1,0 +1,36 @@
+# 月度 vnpy 适配器兼容性巡检（testing-and-evals.md §9.2、R3）。
+name: vnpy-compat
+on:
+  schedule:
+    - cron: "0 3 1 * *" # 每月 1 日 UTC 03:00
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AP_OFFLINE: "1"
+  PYTHONHASHSEED: "0"
+  TZ: UTC
+
+jobs:
+  vnpy-compat:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.11.7"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv sync --locked --all-groups
+      - run: uv run lint-imports
+      - name: 验证 vnpy_bridge 无可选依赖下的安全降级与协议映射
+        run: uv run pytest tests/unit/test_m7_extensions.py -k vnpy -v
+      - name: 尝试安装 [vnpy] extra 并验证导入（允许上游未提供 3.12 wheel 时告警继续）
+        continue-on-error: true
+        run: |
+          uv pip install "vnpy>=3.9.0"
+          uv run python -c "import vnpy; from alphapilot.trading.gateways import vnpy_bridge; print('vnpy ok:', vnpy.__version__)"
+          uv run pytest tests/unit/test_m7_extensions.py -k vnpy -v

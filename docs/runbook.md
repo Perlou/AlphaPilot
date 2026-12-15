@@ -4,6 +4,19 @@
 
 ## 1. 服务启动与日常巡检
 
+### 1.1 容器化全栈启动（生产推荐）
+```bash
+# 1. 准备 .env（设置强随机 AP_JWT_KEYS、POSTGRES_PASSWORD、DEEPSEEK_API_KEY 等）
+cp .env.example .env
+
+# 2. 构建并启动完整栈（postgres → migrate → api / worker → web）
+make up-stack
+
+# 3. 可选：同时启用 MCP Streamable-HTTP 服务（需在 .env 配置 AP_API_KEY）
+docker compose -f deploy/compose.yaml --profile mcp up -d --build --wait
+```
+
+### 1.2 本地开发模式
 ```bash
 # 1. 启动 Postgres 16 并确认迁移到最新
 make up && make migrate
@@ -11,7 +24,7 @@ make up && make migrate
 # 2. 启动 API 服务（默认 127.0.0.1:8000）
 uv run ap serve
 
-# 3. 启动异步 Worker（默认同时开启 Reaper 租约回收与 16:30 交易日调度器）
+# 3. 启动异步 Worker（默认同时开启 Reaper、16:30 调度器及 :9101/healthz 探针）
 uv run ap worker --concurrency 4
 
 # 4. 启动 Web 控制台（开发环境）或使用 deploy/Dockerfile.web + nginx
@@ -19,9 +32,9 @@ pnpm -C web dev
 ```
 
 健康与就绪检查：
-- `GET /healthz`：进程存活。
-- `GET /readyz`：Postgres 连通性与 Schema 就绪。
-- `GET /metrics`：Prometheus 指标（run 计数、trial 计数、LLM 费用、job 队列延迟）。
+- API：`GET http://127.0.0.1:8000/healthz`（进程存活）、`GET /readyz`（Postgres 连通性与 Schema 就绪）、`GET /metrics`（Prometheus 指标，Nginx 禁止公网访问）。
+- Worker：`GET http://127.0.0.1:9101/healthz`（主循环心跳 ≤ 30s 且 DB 可达）、`GET http://127.0.0.1:9101/metrics`。
+- MCP HTTP：`GET http://127.0.0.1:8765/healthz`（免鉴权只读探针；其余 `/mcp` 路由强制 API Key 鉴权）。
 - 审计链完整性校验：`uv run ap audit verify` 或在 Web 控制台「设置与用量 → 审计日志哈希链校验」点击「立即校验」。
 
 ## 2. 每日 16:30 自动化闭环与手动补跑

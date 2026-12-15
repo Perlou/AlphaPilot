@@ -1,5 +1,27 @@
-# M0 只有 Postgres（spec §10）。api、worker、mcp、web 等服务随 M4、M5 加入，完整形态见 architecture.md §6.1。
+# AlphaPilot 全栈 Docker Compose 编排（architecture.md §6.1）。
+# 常用用法：
+#   - 仅启动 Postgres（本地开发 / make itest）：make up
+#   - 启动完整生产栈（postgres + migrate + api + worker + web）：make up-stack
+#   - 同时启用 MCP HTTP 服务：docker compose -f deploy/compose.yaml --profile mcp up -d --build --wait
 name: alphapilot
+
+x-app: &app
+  image: alphapilot/app:${AP_VERSION:-dev}
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile.api
+  env_file:
+    - path: ../.env
+      required: false
+  environment:
+    AP_DATABASE_URL: postgresql+psycopg://ap:${POSTGRES_PASSWORD:-ap}@postgres:5432/alphapilot
+    AP_LAKE_DIR: /data/lake
+    AP_OUTPUTS_DIR: /data/outputs
+    AP_CONFIG_DIR: /app/configs
+    TZ: UTC
+    NO_PROXY: ${NO_PROXY:-api.deepseek.com,localhost,127.0.0.1,postgres,api,host.docker.internal,.eastmoney.com,.sina.com.cn}
+  extra_hosts:
+    - "host.docker.internal:host-gateway"   # 容器内访问宿主机上的 Ollama
 
 services:
   postgres:
@@ -17,5 +39,105 @@ services:
       timeout: 3s
       retries: 20
 
+  migrate:
+    <<: *app
+    command: ["sh", "-c", "ap db migrate && ap db setup-checkpointer"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *app
+    command: ["ap", "serve", "--host", "0.0.0.0", "--port", "8000"]
+    ports: ["127.0.0.1:${AP_API_PORT:-8000}:8000"]
+    volumes:
+      - lake:/data/lake:ro
+      - outputs:/data/outputs:ro
+      - ../configs:/app/configs:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/readyz', timeout=2).status == 200 else 1)",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 15s
+
+  worker:
+    <<: *app
+    command: ["ap", "worker"]
+    volumes:
+      - lake:/data/lake
+      - outputs:/data/outputs
+      - ../configs:/app/configs:ro
+    stop_grace_period: 30s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9101/healthz', timeout=2).status == 200 else 1)",
+        ]
+      interval: 15s
+      timeout: 3s
+      retries: 4
+      start_period: 15s
+
+  mcp:
+    <<: *app
+    profiles: ["mcp"]
+    command: ["ap", "mcp", "serve", "--profile", "research", "--transport", "http", "--host", "0.0.0.0", "--port", "8765"]
+    ports: ["127.0.0.1:${AP_MCP_PORT:-8765}:8765"]
+    volumes:
+      - lake:/data/lake:ro
+      - ../configs:/app/configs:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8765/healthz', timeout=2).status == 200 else 1)",
+        ]
+      interval: 15s
+      timeout: 3s
+      retries: 4
+      start_period: 10s
+
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.web
+    ports: ["127.0.0.1:${AP_WEB_PORT:-8080}:80"]
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
 volumes:
   pgdata: {}
+  lake: {}
+  outputs: {}

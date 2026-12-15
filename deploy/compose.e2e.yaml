@@ -1,0 +1,37 @@
+# 容器化端到端验收覆盖配置（architecture.md §6.1、testing-and-evals.md §9.2）。
+# 用法：
+#   docker compose -f deploy/compose.yaml -f deploy/compose.e2e.yaml up -d --build --wait
+#   E2E_BASE_URL=http://127.0.0.1:8080 pnpm -C web e2e
+#   docker compose -f deploy/compose.yaml -f deploy/compose.e2e.yaml down -v
+
+services:
+  postgres:
+    environment:
+      POSTGRES_DB: alphapilot_e2e
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ap -d alphapilot_e2e"]
+
+  migrate:
+    environment:
+      AP_ENV: test
+      AP_OFFLINE: "1"
+      AP_DATABASE_URL: postgresql+psycopg://ap:${POSTGRES_PASSWORD:-ap}@postgres:5432/alphapilot_e2e
+
+  api:
+    image: alphapilot/app-e2e:${AP_VERSION:-dev}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.api
+      target: e2e
+    command: ["python", "scripts/e2e_backend.py", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      AP_ENV: test
+      AP_OFFLINE: "1"
+      AP_COOKIE_SECURE: "false"
+      AP_DATABASE_URL: postgresql+psycopg://ap:${POSTGRES_PASSWORD:-ap}@postgres:5432/alphapilot_e2e
+      DATABASE_URL: postgresql+psycopg://ap:${POSTGRES_PASSWORD:-ap}@postgres:5432/alphapilot_e2e
+      E2E_JWT_SECRET: v1:m5-e2e-jwt-secret-key-at-least-32-bytes-long
+
+  # scripts/e2e_backend.py 内置确定性 FakeLLM 内存 Worker，避免外部 worker 抢占同一队列
+  worker:
+    profiles: ["disabled-in-e2e"]
