@@ -14,6 +14,7 @@ from alphapilot.llm.schemas import PlanOutput
 from alphapilot.llm.types import CallCtx, LLMToolSpec
 
 _PLANNER_TOOLS: tuple[str, ...] = ("data.describe", "research.trials", "registry.list")
+_PLANNER_ALT_TOOLS: tuple[str, ...] = ("alt.sentiment_summary", "rag.search_reports")
 
 
 def _norm_stmt(text: str) -> str:
@@ -49,17 +50,28 @@ def make_plan_node(deps: NodeDeps) -> Callable[[ResearchState], Coroutine[Any, A
                 for h in state["hypotheses"]
             ]
 
+        has_alt_fields = bool(deps.alt_fields_available)
+        has_rag = deps.services.alt_rag_store is not None
+
         messages = ContextBuilder.build_planner(
             goal=clean_goal,
             k_hypotheses=cfg.k_hypotheses,
             horizon=cfg.horizon,
             sample_every=cfg.sample_every,
             prior_summary=prior_summary,
+            alt_fields=deps.alt_fields_available,
+            rag_available=has_rag,
         )
 
-        # 仅暴露 3 个只读 research 工具给 planner ReAct
+        # 基础只读工具 + 按需暴露 M8 另类情绪摘要与 PIT 研报检索工具（严格受 G1/G5/G6 约束）
+        planner_tool_names: list[str] = list(_PLANNER_TOOLS)
+        if has_alt_fields:
+            planner_tool_names.append("alt.sentiment_summary")
+        if has_rag:
+            planner_tool_names.append("rag.search_reports")
+
         llm_tools: list[LLMToolSpec] = []
-        for tname in _PLANNER_TOOLS:
+        for tname in planner_tool_names:
             spec = deps.gateway.registry.resolve(tname)
             llm_tools.append(
                 LLMToolSpec(

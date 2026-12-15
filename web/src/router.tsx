@@ -5,6 +5,7 @@
 import { createBrowserRouter } from "react-router";
 import { AppShell } from "./components/layout/AppShell";
 import { AlertsPage } from "./features/alerts/AlertsPage";
+import { AltDataPage } from "./features/alt/AltDataPage";
 import { ApprovalsPage } from "./features/approvals/ApprovalsPage";
 import { LoginPage } from "./features/auth/LoginPage";
 import { BacktestDetailPage, BacktestsListPage } from "./features/backtests/BacktestsPage";
@@ -40,6 +41,7 @@ export const router = createBrowserRouter([
       { path: "paper", element: <PaperPage /> },
       { path: "paper/:acct", element: <PaperPage /> },
       { path: "alerts", element: <AlertsPage /> },
+      { path: "alt", element: <AltDataPage /> },
       { path: "settings", element: <SettingsPage /> },
       { path: "*", element: <NotFoundPage /> },
     ],

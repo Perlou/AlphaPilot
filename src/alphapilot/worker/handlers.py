@@ -6,12 +6,13 @@ import json
 import os
 import threading
 from collections.abc import Callable
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from langgraph.types import Command
-from sqlalchemy import text
+from sqlalchemy import select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -27,11 +28,14 @@ from alphapilot.agents.research.state import (
 )
 from alphapilot.core.clock import Clock, SystemClock
 from alphapilot.core.settings import Settings
+from alphapilot.data.alt.models import AltDocType, AltDocument, SentimentRecord
+from alphapilot.data.alt.store import attach_alt_sentiment_to_panel
 from alphapilot.data.lake import Lake
 from alphapilot.data.panel import FactorPanel, load_course_panel
 from alphapilot.data.snapshot import FileSnapshotRepository
 from alphapilot.data.sources.synthetic import synthetic_panel
 from alphapilot.db.jobs import JobRecord
+from alphapilot.db.models import AltChunkRow, AltDocumentRow, AltSentimentScoreRow
 from alphapilot.db.repos import PgStores
 from alphapilot.llm import (
     Accounting,
@@ -47,10 +51,14 @@ from alphapilot.llm import (
     Provider,
     load_llm_config,
 )
+from alphapilot.quant.alt.chunker import TextChunk
+from alphapilot.quant.alt.pit import SHANGHAI_TZ, TimestampPrecision, normalize_published_at
+from alphapilot.quant.alt.retriever import PitBm25Retriever
 from alphapilot.quant.research.splits import SampleSplit
+from alphapilot.services.altdata import serialize_rag_hits
 from alphapilot.services.runs import RunsService
 from alphapilot.tools import InProcessGateway, build_default_registry
-from alphapilot.tools.context import HoldoutDataView, IsDataView, ToolContext, ToolServices
+from alphapilot.tools.context import AltRagStore, HoldoutDataView, IsDataView, ToolContext, ToolServices
 from alphapilot.tools.guards import InMemorySessionLimiter
 
 PanelLoader = Callable[[str], tuple[FactorPanel, list[str]]]
@@ -78,8 +86,140 @@ class PgCancelToken:
             raise RunCancelled(f"研究 run {run_id} 已被取消")
 
 
+class PgAltRagStore:
+    """基于同步 SQLAlchemy 会话的 Point-in-Time 研报/公告检索引擎（满足 AltRagStore 协议）。"""
+
+    def __init__(self, sync_sf: sessionmaker[Session]) -> None:
+        self._sf = sync_sf
+
+    def search(
+        self,
+        query: str,
+        *,
+        as_of: datetime,
+        as_of_trade_date: date | None = None,
+        symbol: str | None = None,
+        doc_types: Any = None,
+        top_k: int = 5,
+    ) -> list[dict[str, Any]]:
+        as_of_cn = normalize_published_at(as_of, precision="exact")
+        stmt = select(AltChunkRow).where(AltChunkRow.published_at <= as_of_cn.astimezone(UTC))
+        if as_of_trade_date is not None:
+            stmt = stmt.where(
+                AltChunkRow.effective_trade_date.is_not(None),
+                AltChunkRow.effective_trade_date <= as_of_trade_date,
+            )
+        if symbol is not None:
+            stmt = stmt.where(AltChunkRow.symbol == symbol)
+        if doc_types is not None:
+            stmt = stmt.where(AltChunkRow.doc_type.in_(list(doc_types)))
+
+        with self._sf() as session:
+            rows = session.execute(stmt).scalars().all()
+
+        chunks = [
+            TextChunk(
+                chunk_id=r.chunk_id,
+                doc_id=r.doc_id,
+                chunk_index=r.chunk_index,
+                content=r.content,
+                published_at=r.published_at.astimezone(SHANGHAI_TZ),
+                effective_trade_date=r.effective_trade_date,
+                symbol=r.symbol,
+                doc_type=r.doc_type,
+                is_synthetic=r.is_synthetic,
+                title=r.title,
+            )
+            for r in rows
+        ]
+        retriever = PitBm25Retriever(chunks)
+        hits = retriever.search(
+            query,
+            as_of=as_of_cn,
+            as_of_trade_date=as_of_trade_date,
+            symbol=symbol,
+            doc_types=doc_types,
+            top_k=top_k,
+        )
+        return serialize_rag_hits(hits)
+
+
+def _has_pg_alt_chunks(sync_sf: sessionmaker[Session]) -> bool:
+    try:
+        with sync_sf() as session:
+            row = session.execute(text("SELECT 1 FROM ap.alt_chunks LIMIT 1")).first()
+            return row is not None
+    except SQLAlchemyError:
+        return False
+
+
+def _maybe_attach_pg_alt_sentiment(
+    sync_sf: sessionmaker[Session],
+    panel: FactorPanel,
+    biases: list[str],
+    *,
+    scorer_id: str = "lexicon_v1",
+) -> tuple[FactorPanel, list[str]]:
+    """当 Postgres 中存在另类文档与情绪打分时，自动按 15:00 PIT 规则挂载至 FactorPanel。"""
+    try:
+        with sync_sf() as session:
+            doc_rows = (
+                session.execute(select(AltDocumentRow).where(AltDocumentRow.doc_type.in_(["news", "announcement"])))
+                .scalars()
+                .all()
+            )
+            if not doc_rows:
+                return panel, biases
+            sc_rows = (
+                session.execute(select(AltSentimentScoreRow).where(AltSentimentScoreRow.scorer_id == scorer_id))
+                .scalars()
+                .all()
+            )
+            if not sc_rows:
+                return panel, biases
+    except SQLAlchemyError:
+        return panel, biases
+
+    docs = [
+        AltDocument(
+            doc_id=r.doc_id,
+            doc_type=cast(AltDocType, r.doc_type),
+            source=r.source,
+            symbol=r.symbol,
+            title=r.title,
+            body=r.body,
+            published_at=r.published_at.astimezone(SHANGHAI_TZ),
+            timestamp_precision=cast(TimestampPrecision, r.timestamp_precision),
+            effective_trade_date=r.effective_trade_date,
+            is_synthetic=r.is_synthetic,
+            metadata=dict(r.metadata_ or {}),
+        )
+        for r in doc_rows
+    ]
+    scores = [
+        SentimentRecord(
+            doc_id=r.doc_id,
+            scorer_id=r.scorer_id,
+            score=float(r.score),
+            confidence=float(r.confidence),
+            event_tags=tuple(str(t) for t in (r.event_tags or [])),
+            uses_llm=bool(r.uses_llm),
+            model_id=r.model_id,
+            knowledge_cutoff=r.knowledge_cutoff,
+            scored_at=r.scored_at,
+        )
+        for r in sc_rows
+    ]
+    attached, alt_biases = attach_alt_sentiment_to_panel(panel, docs, scores)
+    merged_biases = list(biases)
+    for b in alt_biases:
+        if b not in merged_biases:
+            merged_biases.append(b)
+    return attached, merged_biases
+
+
 def default_panel_loader(settings: Settings, sync_sf: sessionmaker[Session]) -> PanelLoader:
-    """根据 snapshot_id 从数据湖或合成面板加载 FactorPanel。"""
+    """根据 snapshot_id 从数据湖或合成面板加载 FactorPanel（并自动挂载已入库的 M8 另类情绪宽表）。"""
 
     def _load(snapshot_id: str) -> tuple[FactorPanel, list[str]]:
         with sync_sf() as session:
@@ -103,14 +243,14 @@ def default_panel_loader(settings: Settings, sync_sf: sessionmaker[Session]) -> 
             repo = FileSnapshotRepository(settings.lake_dir)
             snap = repo.load(snapshot_id)
             panel = load_course_panel(lake, snap)
-            return panel, biases
+            return _maybe_attach_pg_alt_sentiment(sync_sf, panel, biases)
 
         # 合成快照或无本地 lake 文件时，确定性重建合成面板（绑定 snapshot_id）
         syn = synthetic_panel(n=32, seed=7)
         syn.snapshot_id = snapshot_id
         if "synthetic_data" not in biases:
             biases.append("synthetic_data")
-        return syn, biases
+        return _maybe_attach_pg_alt_sentiment(sync_sf, syn, biases)
 
     return _load
 
@@ -134,6 +274,7 @@ def _build_pg_tool_services(
     universe_id: str,
     known_biases: list[str],
     sync_sf: sessionmaker[Session],
+    alt_rag_store: AltRagStore | None = None,
 ) -> ToolServices:
     is_cache: dict[tuple[str, str, int, int, date | None], IsDataView] = {}
     ho_cache: dict[tuple[str, str, int, int], HoldoutDataView] = {}
@@ -195,6 +336,7 @@ def _build_pg_tool_services(
         ops_store=stores.ops_store,
         session_limiter=limiter,
         run_kind_lookup=_run_kind,
+        alt_rag_store=alt_rag_store,
     )
 
 
@@ -247,12 +389,14 @@ class ResearchJobHandler:
         providers = self._provider_factory(llm_cfg, raw_cfg)
 
         stores = PgStores(self._sync_sf, clock=self._clock)
+        alt_rag: AltRagStore | None = PgAltRagStore(self._sync_sf) if _has_pg_alt_chunks(self._sync_sf) else None
         tool_services = _build_pg_tool_services(
             stores,
             panel,
             universe_id="course_panel_v1",
             known_biases=biases,
             sync_sf=self._sync_sf,
+            alt_rag_store=alt_rag,
         )
         cache_mode: Any = "off" if use_fake else llm_cfg.cache.mode
         cache = LLMCache(mode=cache_mode, backend=FileCacheBackend(Path(llm_cfg.cache.file_dir)))
@@ -313,6 +457,7 @@ class ResearchJobHandler:
             n_symbols=len(panel.codes),
             date_start=panel.dates[0].date().isoformat(),
             date_end=panel.dates[-1].date().isoformat(),
+            alt_fields_available=tuple(sorted(panel.alt_fields.keys())),
         )
         return deps, research_cfg, stores
 

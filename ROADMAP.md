@@ -4,7 +4,7 @@
 >
 > 状态图例：✅ 完成 · 🔄 进行中 · ⏳ 未开始 · 🅾️ 可选
 
-**当前阶段：M8（另类数据）✅（全部里程碑 M0–M8 全部完成）— 待确认合并**
+**当前阶段：M0–M8 全部交付，生产部署/CI 流水线与 M8 另类数据全链路集成均已闭环**
 
 ---
 
@@ -134,3 +134,5 @@
 | 2026-12-13 | 完成 M6（生产闭环）：实现因子上线/下线同事务生成不可变 `strategy_version`、`hs300_current` 数据刷新与偏差披露、`PaperTradingService` 持久化模拟盘/历史回放/封存窗口校验/崩溃重跑幂等与确定性 P1 Kill-Switch、`Monitor Graph`（6 动作白名单 + 日报 `faithfulness` 兜底）、交易日 16:30 `TradingScheduler`、生产 CLI 与 `docs/runbook.md`，全套离线单测与真实 Postgres 16 生产闭环集成测试全部通过 |
 | 2026-12-14 | 完成 M7（扩展与收尾）：实现 `vnpy_bridge`（`[vnpy]` extra、PaperGateway 桥接及默认关闭的 CTP/XT 接口，严守 `R3`）、Alpha158 24 因子 DSL 基线库、完整 Evals 评测框架（`ap eval run --suite core|smoke|null-stats`，含植入因子召回率、零信号 FDR、Wilson/Clopper-Pearson 统计与 `S == 0` 护栏对抗验证）、MkDocs 文档站与 `scripts/demo.py` 一键离线演示，全套离线单测、eval 门槛与 `mkdocs build` 全部通过 |
 | 2026-12-14 | 完成 M8（另类数据）：完成独立规格书 `docs/superpowers/specs/2026-12-14-m8-alternative-data-design.md`，实现 15:00 `Asia/Shanghai` Point-in-Time 对齐与截断等价校验、确定性金融词典打分器与可选离线 `LlmSentimentScorer`、5 个另类 DSL 字段融合、可见子集动态 IDF 的 PIT-BM25 研报检索引擎、Postgres 16 迁移 `0002_m8_altdata`（只追加表与 SQL PIT 检索）、`rag.search_reports`/`alt.sentiment_summary`（G1/G5 护栏与 MCP 映射）及 `ap alt` CLI，全量离线测试（379 passed）与真实 Postgres 16 集成测试（9/9 passed）全部通过 |
+| 2026-12-15 | 完成生产部署编排与完整 CI 流水线：新增 `deploy/Dockerfile.api`、全栈 `deploy/compose.yaml`（`postgres`/`migrate`/`api`/`worker`/`mcp`/`web`）与 `deploy/compose.e2e.yaml`、Worker `:9101/healthz` 与 MCP `/healthz` 探针、`scripts/check_coverage.py`（`core`/`quant`/`tools` 分包 ≥ 85% 门禁）、完整 `.github/workflows/ci.yml`（含 `integration`/`web` OpenAPI drift/`docs`/`eval-smoke`/`coverage-gate`/nightly `e2e`/`eval-stats`）与月度 `vnpy-compat.yml` |
+| 2026-12-15 | 完成 M8 另类数据全链路集成：扩展 `HypothesisDraft` 与 `data.describe` 支持 5 个另类情绪字段、Research Agent `plan`/`code` 节点按需挂载 `alt.sentiment_summary` 与 `rag.search_reports`、Research/Production Worker 自动按 15:00 PIT 挂载情绪宽表（生产流水线严守 `R7` 零 LLM）与 `PgAltRagStore`、Monitor Graph 采集当日情绪证据并隔离不可信研报切片、新增严守 `R9` 的 `AltQueryService` 与 FastAPI `/api/v1/alt/*` 路由、同步 OpenAPI 契约并上线 Web 控制台「另类数据」页面（`/alt`） |

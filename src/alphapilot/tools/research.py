@@ -47,6 +47,14 @@ FIELD_CATALOG: tuple[dict[str, str], ...] = (
     {"name": "ret", "desc": "日对数/简单收益率（后复权）", "unit": "ratio"},
 )
 
+ALT_FIELD_CATALOG: tuple[dict[str, str], ...] = (
+    {"name": "news_sent", "desc": "15:00 PIT 对齐新闻情绪均值（[-1, 1]，无事件为 NaN）", "unit": "score"},
+    {"name": "news_cnt", "desc": "15:00 PIT 对齐当日有效新闻篇数", "unit": "count"},
+    {"name": "ann_sent", "desc": "15:00 PIT 对齐公告情绪均值（[-1, 1]，无事件为 NaN）", "unit": "score"},
+    {"name": "ann_cnt", "desc": "15:00 PIT 对齐当日有效公告篇数", "unit": "count"},
+    {"name": "alt_sent", "desc": "15:00 PIT 对齐新闻与公告综合情绪均值（公告 1.5x 权重）", "unit": "score"},
+)
+
 FieldLiteral = Literal["open", "high", "low", "close", "volume", "amount", "turnover", "vwap", "ret"]
 
 
@@ -153,8 +161,11 @@ class DataDescribeOut(BaseModel):
 def _run_data_describe(ctx: ToolContext, _params: DataDescribeIn) -> ToolResult:
     view = ctx.services.data_view_factory(ctx, None)
     ops = [{"name": name, "n_series": n_s, "has_window": has_w} for name, (n_s, has_w) in sorted(FUNCS.items())]
+    mounted_alt = set(view.panel_is.alt_fields.keys())
+    fields = list(FIELD_CATALOG)
+    fields.extend(item for item in ALT_FIELD_CATALOG if item["name"] in mounted_alt)
     data = {
-        "fields": list(FIELD_CATALOG),
+        "fields": fields,
         "operators": ops,
         "max_window": MAX_WINDOW,
         "n_symbols": len(view.panel_is.codes),

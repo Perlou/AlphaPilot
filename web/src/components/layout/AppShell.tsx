@@ -15,6 +15,7 @@ import {
   Layers,
   LogOut,
   Moon,
+  Newspaper,
   Settings,
   Sun,
   Wallet,
@@ -41,6 +42,7 @@ const NAV_ITEMS = [
   { to: "/backtests", label: "回测", icon: BarChart3, end: false },
   { to: "/paper", label: "模拟盘", icon: Wallet, end: false },
   { to: "/alerts", label: "告警与日报", icon: AlertTriangle, end: false, badgeKey: "alerts" as const },
+  { to: "/alt", label: "另类数据", icon: Newspaper, end: false },
   { to: "/settings", label: "设置与用量", icon: Settings, end: false },
 ];
 

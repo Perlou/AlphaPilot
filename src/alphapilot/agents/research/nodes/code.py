@@ -43,6 +43,7 @@ def make_code_node(deps: NodeDeps) -> Callable[[ResearchState], Coroutine[Any, A
             expected_sign=hyp.expected_sign,
             last_error=last_error,
             revise_feedback=revise_feedback,
+            alt_fields=deps.alt_fields_available,
         )
 
         step_idx = state["llm_steps"].get("coder", 0)

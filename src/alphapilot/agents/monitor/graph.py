@@ -73,6 +73,7 @@ async def run_monitor_graph(
         "production_factors": [],
         "valid_trading_dates": [],
         "recent_diagnosis_codes": [],
+        "untrusted_alt_context": [],
         "diagnoses": [],
         "proposals": [],
         "approval_ids": [],

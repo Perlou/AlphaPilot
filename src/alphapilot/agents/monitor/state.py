@@ -25,6 +25,7 @@ EvidenceKind = Literal[
     "sector",
     "pipeline",
     "data_quality",
+    "alt_sentiment",
     "killswitch",
 ]
 
@@ -166,6 +167,7 @@ class MonitorCollection:
     production_factors: set[str] = field(default_factory=set)
     valid_trading_dates: set[str] = field(default_factory=set)
     recent_diagnosis_codes: list[str] = field(default_factory=list)
+    untrusted_alt_context: list[dict[str, Any]] = field(default_factory=list)
 
 
 class MonitorDataPort(Protocol):
@@ -208,6 +210,7 @@ class MonitorState(TypedDict):
     production_factors: list[str]
     valid_trading_dates: list[str]
     recent_diagnosis_codes: list[str]
+    untrusted_alt_context: list[dict[str, Any]]
     diagnoses: list[Diagnosis]
     proposals: list[OpsProposal]
     approval_ids: list[str]

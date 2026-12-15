@@ -7,19 +7,23 @@ import json
 from collections.abc import Callable
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import structlog
-from sqlalchemy import text
+from sqlalchemy import select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from alphapilot.core.clock import CN_TZ
 from alphapilot.core.settings import Settings
+from alphapilot.data.alt.models import AltDocType, AltDocument, SentimentRecord
+from alphapilot.data.alt.store import attach_alt_sentiment_to_panel
 from alphapilot.data.lake import Lake
 from alphapilot.data.panel import FactorPanel, load_course_panel
 from alphapilot.data.refresh import refresh_lake
 from alphapilot.data.snapshot import FileSnapshotRepository
 from alphapilot.db.jobs import JobRecord, enqueue_job_async
+from alphapilot.db.models import AltDocumentRow, AltSentimentScoreRow
 from alphapilot.llm import (
     Accounting,
     FileCacheBackend,
@@ -30,6 +34,7 @@ from alphapilot.llm import (
     Provider,
     load_llm_config,
 )
+from alphapilot.quant.alt.pit import SHANGHAI_TZ, TimestampPrecision
 from alphapilot.services.auth import Principal
 from alphapilot.services.monitor import MonitorDailyService
 from alphapilot.services.paper import PaperTradingService
@@ -155,6 +160,78 @@ class ProductionJobHandlers:
         _LOG.info("worker.data_update.done", date=td_str, snapshot_id=rep.snapshot_id, updated=rep.symbols_updated)
         return rep.to_dict()
 
+    async def _maybe_attach_alt_sentiment(
+        self,
+        session: AsyncSession,
+        panel: FactorPanel,
+        *,
+        scorer_id: str = "lexicon_v1",
+    ) -> FactorPanel:
+        """为每日生产流水线挂载确定性 15:00 PIT 另类情绪宽表（仅消费非 LLM 预计算分，严守 R7）。"""
+        if panel.alt_fields:
+            return panel
+        try:
+            doc_rows = (
+                (
+                    await session.execute(
+                        select(AltDocumentRow).where(AltDocumentRow.doc_type.in_(["news", "announcement"]))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if not doc_rows:
+                return panel
+            sc_rows = (
+                (
+                    await session.execute(
+                        select(AltSentimentScoreRow).where(
+                            AltSentimentScoreRow.scorer_id == scorer_id,
+                            AltSentimentScoreRow.uses_llm.is_(False),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if not sc_rows:
+                return panel
+        except SQLAlchemyError:
+            return panel
+
+        docs = [
+            AltDocument(
+                doc_id=r.doc_id,
+                doc_type=cast(AltDocType, r.doc_type),
+                source=r.source,
+                symbol=r.symbol,
+                title=r.title,
+                body=r.body,
+                published_at=r.published_at.astimezone(SHANGHAI_TZ),
+                timestamp_precision=cast(TimestampPrecision, r.timestamp_precision),
+                effective_trade_date=r.effective_trade_date,
+                is_synthetic=r.is_synthetic,
+                metadata=dict(r.metadata_ or {}),
+            )
+            for r in doc_rows
+        ]
+        scores = [
+            SentimentRecord(
+                doc_id=r.doc_id,
+                scorer_id=r.scorer_id,
+                score=float(r.score),
+                confidence=float(r.confidence),
+                event_tags=tuple(str(t) for t in (r.event_tags or [])),
+                uses_llm=False,
+                model_id=r.model_id,
+                knowledge_cutoff=r.knowledge_cutoff,
+                scored_at=r.scored_at,
+            )
+            for r in sc_rows
+        ]
+        attached, _biases = attach_alt_sentiment_to_panel(panel, docs, scores)
+        return attached
+
     async def handle_pipeline_daily(self, job: JobRecord) -> dict[str, Any]:
         """执行每日模拟盘流水线（单日或 replay_range），成功后若 chain=True 则串联投递 monitor.daily。"""
         payload = job.payload
@@ -168,6 +245,7 @@ class ProductionJobHandlers:
         panel, eff_snap_id = await asyncio.to_thread(self._load_panel_for_date, snapshot_id)
 
         async with self._async_sf() as session:
+            panel = await self._maybe_attach_alt_sentiment(session, panel)
             if "replay_start" in payload and "replay_end" in payload:
                 actor = Principal(
                     user_id=str(payload.get("actor_id") or "usr_system"),

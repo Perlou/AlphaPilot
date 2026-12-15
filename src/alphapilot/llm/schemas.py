@@ -17,11 +17,28 @@ Family = Literal[
     "overnight",
     "size_proxy",
     "quality_proxy",
+    "sentiment",
+    "event",
     "other",
 ]
 
 DSL_ALLOWED_FIELDS: frozenset[str] = frozenset(
-    {"open", "high", "low", "close", "volume", "amount", "turnover", "vwap", "ret"}
+    {
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "amount",
+        "turnover",
+        "vwap",
+        "ret",
+        "news_sent",
+        "news_cnt",
+        "ann_sent",
+        "ann_cnt",
+        "alt_sent",
+    }
 )
 
 REPORT_SECTION_IDS: tuple[str, ...] = (

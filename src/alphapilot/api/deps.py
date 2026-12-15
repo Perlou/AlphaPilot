@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from alphapilot.core.settings import Settings
 from alphapilot.db.event_hub import EventHub
+from alphapilot.services.alt_query import AltQueryService
 from alphapilot.services.approvals_pg import PgApprovalService
 from alphapilot.services.auth import AuthService, Principal, RoleName, has_role
 from alphapilot.services.catalog import AdminService, BacktestsService, FactorsService, LLMUsageService
@@ -35,6 +36,7 @@ class AppContainer:
     llm_usage: LLMUsageService
     admin: AdminService
     ops: OpsQueryService
+    alt: AltQueryService
 
 
 def get_container(request: Request) -> AppContainer:

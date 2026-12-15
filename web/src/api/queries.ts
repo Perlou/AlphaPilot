@@ -8,6 +8,11 @@ import { qk } from "./keys";
 import type {
   AdminUserOut,
   AlertOut,
+  AltDailySentimentPoint,
+  AltDocType,
+  AltDocumentOut,
+  AltRagSearchOut,
+  AltSummaryOut,
   ApiKeyOut,
   ApprovalOut,
   BacktestOut,
@@ -584,5 +589,64 @@ export function useVerifyAudit() {
         "/api/v1/admin/audit/verify",
         { method: "POST" },
       ),
+  });
+}
+
+export function useAltSummary() {
+  return useQuery({
+    queryKey: qk.alt.summary(),
+    queryFn: () => apiRequest<AltSummaryOut>("/api/v1/alt/summary"),
+    staleTime: 30_000,
+  });
+}
+
+export function useAltDocuments(params: {
+  doc_type?: AltDocType | "";
+  symbol?: string;
+  scorer_id?: string;
+  limit?: number;
+} = {}) {
+  const qs = new URLSearchParams();
+  if (params.doc_type) qs.set("doc_type", params.doc_type);
+  if (params.symbol?.trim()) qs.set("symbol", params.symbol.trim());
+  if (params.scorer_id) qs.set("scorer_id", params.scorer_id);
+  if (params.limit) qs.set("limit", String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return useQuery({
+    queryKey: qk.alt.documents(params),
+    queryFn: () => apiRequest<{ scorer_id: string; items: AltDocumentOut[] }>(`/api/v1/alt/documents${suffix}`),
+    staleTime: 15_000,
+  });
+}
+
+export function useAltDailySentiment(params: { scorer_id?: string; symbol?: string; limit?: number } = {}) {
+  const qs = new URLSearchParams();
+  if (params.scorer_id) qs.set("scorer_id", params.scorer_id);
+  if (params.symbol?.trim()) qs.set("symbol", params.symbol.trim());
+  if (params.limit) qs.set("limit", String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return useQuery({
+    queryKey: qk.alt.dailySentiment(params),
+    queryFn: () =>
+      apiRequest<{ scorer_id: string; symbol: string | null; items: AltDailySentimentPoint[] }>(
+        `/api/v1/alt/sentiment/daily${suffix}`,
+      ),
+    staleTime: 30_000,
+  });
+}
+
+export function useAltRagSearch() {
+  return useMutation({
+    mutationFn: (body: {
+      query: string;
+      as_of?: string | null;
+      symbol?: string | null;
+      doc_types?: AltDocType[];
+      top_k?: number;
+    }) =>
+      apiRequest<AltRagSearchOut>("/api/v1/alt/rag/search", {
+        method: "POST",
+        body: JSON.stringify(body),
+      }),
   });
 }

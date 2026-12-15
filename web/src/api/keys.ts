@@ -44,6 +44,11 @@ export const qk = {
   llmUsage: (since = "", runId = "") => ["llm", "usage", since, runId] as const,
   snapshots: () => ["snapshots"] as const,
   routing: () => ["settings", "llm-routing"] as const,
+  alt: {
+    summary: () => ["alt", "summary"] as const,
+    documents: (f: Record<string, unknown> = {}) => ["alt", "documents", f] as const,
+    dailySentiment: (f: Record<string, unknown> = {}) => ["alt", "sentiment", "daily", f] as const,
+  },
   admin: {
     users: () => ["admin", "users"] as const,
     jobs: (f: Record<string, unknown> = {}) => ["admin", "jobs", f] as const,

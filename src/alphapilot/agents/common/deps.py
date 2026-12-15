@@ -106,6 +106,7 @@ class NodeDeps:
     date_end: str = ""
     cutoff_override: date | None = None
     strict_redaction: bool = False
+    alt_fields_available: tuple[str, ...] = ()
     # 供崩溃恢复检测某节点是否曾执行过
     _node_attempts: dict[tuple[str, str], int] = field(default_factory=dict)
 

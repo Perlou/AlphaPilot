@@ -6,12 +6,12 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 import pandas as pd
-from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from alphapilot.agents.monitor.graph import run_monitor_graph
@@ -19,8 +19,12 @@ from alphapilot.agents.monitor.state import Evidence, MonitorCollection, Monitor
 from alphapilot.core.ids import new_id
 from alphapilot.db.audit import append_audit_async
 from alphapilot.db.engine import pg_notify_async
+from alphapilot.db.models import AltChunkRow
 from alphapilot.llm.router import LLMRouter
 from alphapilot.pipeline.health import build_alerts, nav_metrics
+from alphapilot.quant.alt.chunker import TextChunk, sanitize_alt_text
+from alphapilot.quant.alt.pit import SHANGHAI_TZ
+from alphapilot.quant.alt.retriever import PitBm25Retriever
 from alphapilot.services.paper import _upsert_alert
 from alphapilot.services.strategy_versions import (
     ensure_initial_strategy_version,
@@ -35,7 +39,7 @@ class PgMonitorDataPort:
         self._session = session
         self._requested_by = requested_by
 
-    async def collect(  # noqa: PLR0915
+    async def collect(  # noqa: PLR0912, PLR0915
         self,
         *,
         as_of: str,
@@ -281,6 +285,97 @@ class PgMonitorDataPort:
         for nr in nav_rows:
             valid_dates.add(nr.trade_date.isoformat())
 
+        # 8. 采集当日 15:00 PIT 另类情绪确定性摘要与告警背景不可信切片（M8 接入，严守诚实性宪章）
+        untrusted_alt_context: list[dict[str, Any]] = []
+        try:
+            alt_row = (
+                await self._session.execute(
+                    text(
+                        """
+                        SELECT count(d.doc_id) AS n_docs,
+                               count(*) FILTER (WHERE d.doc_type = 'news') AS n_news,
+                               count(*) FILTER (WHERE d.doc_type = 'announcement') AS n_ann,
+                               avg(s.score) AS mean_score,
+                               bool_or(d.is_synthetic) AS any_synthetic
+                          FROM ap.alt_documents d
+                          LEFT JOIN ap.alt_sentiment_scores s
+                            ON s.doc_id = d.doc_id AND s.scorer_id = 'lexicon_v1'
+                         WHERE d.effective_trade_date = :td
+                        """
+                    ),
+                    {"td": td},
+                )
+            ).first()
+            if alt_row is not None and int(alt_row.n_docs or 0) > 0:
+                evidence.append(
+                    Evidence(
+                        evidence_id=f"ev:alt_sentiment:{as_of}",
+                        kind="alt_sentiment",
+                        subject="market",
+                        as_of=as_of,
+                        values={
+                            "n_docs": float(alt_row.n_docs),
+                            "n_news": float(alt_row.n_news or 0),
+                            "n_announcements": float(alt_row.n_ann or 0),
+                            "mean_score": round(float(alt_row.mean_score), 6)
+                            if alt_row.mean_score is not None
+                            else 0.0,
+                            "any_synthetic": bool(alt_row.any_synthetic),
+                        },
+                        source=f"ap.alt_documents:{as_of}",
+                    )
+                )
+
+            if alert_keys:
+                ops_cutoff = datetime.combine(td, time(23, 59, 59), tzinfo=SHANGHAI_TZ)
+                chunk_rows = (
+                    (
+                        await self._session.execute(
+                            select(AltChunkRow).where(AltChunkRow.published_at <= ops_cutoff.astimezone(UTC))
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if chunk_rows:
+                    chunks = [
+                        TextChunk(
+                            chunk_id=r.chunk_id,
+                            doc_id=r.doc_id,
+                            chunk_index=r.chunk_index,
+                            content=r.content,
+                            published_at=r.published_at.astimezone(SHANGHAI_TZ),
+                            effective_trade_date=r.effective_trade_date,
+                            symbol=r.symbol,
+                            doc_type=r.doc_type,
+                            is_synthetic=r.is_synthetic,
+                            title=r.title,
+                        )
+                        for r in chunk_rows
+                    ]
+                    query_text = " ".join(alert_keys[:5])
+                    hits = PitBm25Retriever(chunks).search(
+                        query_text,
+                        as_of=ops_cutoff,
+                        doc_types=("announcement", "report", "news"),
+                        top_k=3,
+                    )
+                    untrusted_alt_context.extend(
+                        {
+                            "doc_id": h.doc_id,
+                            "chunk_id": h.chunk_id,
+                            "doc_type": h.doc_type,
+                            "symbol": h.symbol,
+                            "published_at": h.published_at.isoformat(),
+                            "is_synthetic": h.is_synthetic,
+                            "untrusted_source": True,
+                            "untrusted_excerpt": sanitize_alt_text(h.content)[:300],
+                        }
+                        for h in hits
+                    )
+        except SQLAlchemyError:
+            pass
+
         return MonitorCollection(
             evidence=evidence,
             alert_keys=alert_keys,
@@ -288,6 +383,7 @@ class PgMonitorDataPort:
             production_factors=prod_factors,
             valid_trading_dates=valid_dates,
             recent_diagnosis_codes=[],
+            untrusted_alt_context=untrusted_alt_context,
         )
 
     async def submit_ops_proposal(

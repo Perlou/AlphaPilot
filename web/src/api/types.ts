@@ -292,3 +292,78 @@ export interface SettingItemOut {
   updated_by: string | null;
   updated_at: string;
 }
+
+export type AltDocType = "news" | "announcement" | "report";
+
+export interface AltScorerSummary {
+  scorer_id: string;
+  uses_llm: boolean;
+  model_id: string | null;
+  knowledge_cutoff: string | null;
+  scored_count: number;
+  avg_score: number | null;
+}
+
+export interface AltSummaryOut {
+  total_documents: number;
+  by_type: { news: number; announcement: number; report: number };
+  total_chunks: number;
+  synthetic_documents: number;
+  date_only_documents: number;
+  latest_effective_trade_date: string | null;
+  latest_published_at: string | null;
+  scorers: AltScorerSummary[];
+  known_biases: string[];
+}
+
+export interface AltDocumentOut {
+  doc_id: string;
+  doc_type: AltDocType;
+  source: string;
+  symbol: string | null;
+  title: string;
+  body_preview: string;
+  published_at: string;
+  timestamp_precision: "exact" | "date_only" | string;
+  effective_trade_date: string | null;
+  is_synthetic: boolean;
+  score: number | null;
+  confidence: number | null;
+  event_tags: string[];
+  uses_llm: boolean;
+  model_id: string | null;
+  knowledge_cutoff: string | null;
+}
+
+export interface AltDailySentimentPoint {
+  trade_date: string;
+  n_docs: number;
+  n_news: number;
+  n_announcements: number;
+  news_sent: number | null;
+  ann_sent: number | null;
+  alt_sent: number | null;
+  any_synthetic: boolean;
+}
+
+export interface AltRagHitOut {
+  chunk_id: string;
+  doc_id: string;
+  doc_type: AltDocType | string;
+  symbol: string | null;
+  title: string;
+  score: number;
+  published_at: string;
+  effective_trade_date: string | null;
+  is_synthetic: boolean;
+  untrusted_source: boolean;
+  untrusted_excerpt: string;
+}
+
+export interface AltRagSearchOut {
+  as_of: string;
+  total_visible_chunks: number;
+  count: number;
+  untrusted_notice: string;
+  items: AltRagHitOut[];
+}
